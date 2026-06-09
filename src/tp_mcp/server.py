@@ -1,91 +1,18 @@
-"""MCP Server implementation for TrainingPeaks."""
-
-import asyncio
-import json
-import logging
+import os
 import sys
-from typing import Any
-
+import time
+import asyncio
+import logging
+import re
+from datetime import date, timedelta, datetime
+from typing import Any, Literal
+from html.parser import HTMLParser
+import httpx
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import (
-    TextContent,
-    Tool,
-)
+from mcp.types import TextContent, Tool
 
-from tp_mcp.auth import get_credential, validate_auth
-from tp_mcp.client.context import athlete_override
-from tp_mcp.tools import (
-    tp_add_note_comment,
-    tp_add_workout_comment,
-    tp_analyze_workout,
-    tp_auth_status,
-    tp_copy_workout,
-    tp_create_availability,
-    tp_create_equipment,
-    tp_create_event,
-    tp_create_library,
-    tp_create_library_item,
-    tp_create_note,
-    tp_create_workout,
-    tp_delete_availability,
-    tp_delete_equipment,
-    tp_delete_event,
-    tp_delete_library,
-    tp_delete_note,
-    tp_delete_workout,
-    tp_delete_workout_file,
-    tp_download_workout_file,
-    tp_get_athlete_settings,
-    tp_get_atp,
-    tp_get_availability,
-    tp_get_equipment,
-    tp_get_events,
-    tp_get_fitness,
-    tp_get_focus_event,
-    tp_get_libraries,
-    tp_get_library_item,
-    tp_get_library_items,
-    tp_get_metrics,
-    tp_get_next_event,
-    tp_get_note,
-    tp_get_note_comments,
-    tp_get_nutrition,
-    tp_get_peaks,
-    tp_get_pool_length_settings,
-    tp_get_profile,
-    tp_get_weekly_summary,
-    tp_get_workout,
-    tp_get_workout_comments,
-    tp_get_workout_note,
-    tp_get_workout_prs,
-    tp_get_workout_types,
-    tp_get_workouts,
-    tp_list_athletes,
-    tp_list_notes,
-    tp_log_metrics,
-    tp_pair_workout,
-    tp_refresh_auth,
-    tp_reorder_workouts,
-    tp_schedule_library_workout,
-    tp_set_workout_note,
-    tp_unpair_workout,
-    tp_update_equipment,
-    tp_update_event,
-    tp_update_ftp,
-    tp_update_hr_zones,
-    tp_update_library_item,
-    tp_update_note,
-    tp_update_nutrition,
-    tp_update_speed_zones,
-    tp_update_workout,
-    tp_upload_workout_file,
-    tp_validate_structure,
-)
-from tp_mcp.tools.events import EVENT_TYPES
-from tp_mcp.tools.workouts import SPORT_TYPE_MAP
-
-# Configure logging to stderr (stdout is used for MCP protocol)
+# Configure logging to stderr (stdout is reserved for MCP JSON-RPC protocol)
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -93,88 +20,1148 @@ logging.basicConfig(
 )
 logger = logging.getLogger("tp-mcp")
 
-# Create the MCP server
+# TrainingPeaks API config
+TP_API_BASE = "https://tpapi.trainingpeaks.com"
+
+SPORT_TYPE_MAP = {
+    "Swim": (1, 1),
+    "Bike": (2, 2),
+    "Run": (3, 3),
+    "Brick": (4, 4),
+    "Crosstrain": (5, 5),
+    "Race": (6, 6),
+    "DayOff": (7, 7),
+    "MtnBike": (8, 8),
+    "Strength": (9, 9),
+    "Custom": (10, 10),
+    "XCSki": (11, 11),
+    "Rowing": (12, 12),
+    "Walk": (13, 13),
+    "Other": (100, 100),
+}
+
+
+def _polyline_bar(t_start: float, t_end: float, intensity: float, polyline: list[list[float]]) -> None:
+    polyline.append([round(t_start, 4), 0.0])
+    polyline.append([round(t_start, 4), round(intensity, 4)])
+    polyline.append([round(t_end, 4), round(intensity, 4)])
+    polyline.append([round(t_end, 4), 0.0])
+
+def _parse_duration(step: dict[str, Any], key_prefix: str = "") -> int:
+    """Robustly parse duration in seconds from various keys and formats."""
+    # Special handle for recovery keys in Claude's custom format
+    if key_prefix == "recovery_":
+        rec_sec = step.get("recovery_seconds")
+        if rec_sec is not None:
+            return int(rec_sec)
+        rec_min = step.get("recovery_minutes")
+        if rec_min is not None:
+            return int(rec_min * 60)
+
+    dur_sec = step.get(f"{key_prefix}duration_seconds")
+    if dur_sec is not None:
+        return int(dur_sec)
+        
+    dur_min = step.get(f"{key_prefix}duration_minutes")
+    if dur_min is not None:
+        return int(dur_min * 60)
+        
+    dur_val = step.get(f"{key_prefix}duration")
+    if dur_val is not None:
+        if isinstance(dur_val, (int, float)):
+            return int(dur_val)
+        val_str = str(dur_val).lower().strip()
+        if ":" in val_str:
+            parts = val_str.split(":")
+            if len(parts) == 2:
+                return int(parts[0]) * 60 + int(parts[1])
+            elif len(parts) == 3:
+                return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+        nums = re.findall(r"\d+\.?\d*", val_str)
+        if nums:
+            val = float(nums[0])
+            if "sec" in val_str or "s" in val_str and not "m" in val_str:
+                return int(val)
+            return int(val * 60)
+            
+    length = step.get(f"{key_prefix}length")
+    if isinstance(length, dict):
+        val = length.get("value", 0)
+        unit = length.get("unit", "second")
+        if unit == "minute":
+            return int(val * 60)
+        return int(val)
+        
+    return 0
+
+
+def _parse_intensity_from_text(text: str, default_class: str) -> tuple[float, float, str]:
+    """Parse qualitative/text intensity to percentage targets and correct class."""
+    if not text:
+        if default_class == "warmUp":
+            return 55.0, 70.0, "warmUp"
+        elif default_class == "coolDown":
+            return 55.0, 70.0, "coolDown"
+        elif default_class == "rest":
+            return 50.0, 60.0, "rest"
+        else:
+            return 80.0, 90.0, "active"
+            
+    text_lower = str(text).lower()
+    if "facil" in text_lower or "suave" in text_lower or "z1" in text_lower or "recuper" in text_lower:
+        if "recuper" in text_lower or "rest" in text_lower or default_class == "rest":
+            return 50.0, 65.0, "rest"
+        return 50.0, 65.0, default_class if default_class in ["warmUp", "coolDown"] else "warmUp"
+    elif "z2" in text_lower or "aerob" in text_lower or "base" in text_lower:
+        return 65.0, 75.0, "active"
+    elif "z3" in text_lower or "tempo" in text_lower or "ritmo" in text_lower:
+        return 75.0, 85.0, "active"
+    elif "sweet" in text_lower or "ss" in text_lower or "z4" in text_lower:
+        return 88.0, 94.0, "active"
+    elif "umbral" in text_lower or "threshold" in text_lower or "z5" in text_lower or "5k" in text_lower or "vo2" in text_lower:
+        if "5k" in text_lower or "vo2" in text_lower:
+            return 110.0, 120.0, "active"
+        return 95.0, 105.0, "active"
+    elif "anaerob" in text_lower or "z6" in text_lower or "max" in text_lower or "rectas" in text_lower or "progresivo" in text_lower:
+        return 120.0, 150.0, "active"
+        
+    return 80.0, 90.0, default_class
+
+
+def _parse_intensity(step: dict[str, Any], key_prefix: str = "", default_class: str = "active") -> tuple[float, float, str]:
+    """Robustly parse intensity min/max and class from various keys."""
+    # Special handle for recovery target in Claude's custom format
+    if key_prefix == "recovery_":
+        for key in ["recovery_target", "recovery_intensity", "recovery_class"]:
+            val = step.get(key)
+            if val is not None and not isinstance(val, (dict, list)):
+                val_str = str(val).strip()
+                return _parse_intensity_from_text(val_str, "rest")
+
+    target = step.get(f"{key_prefix}intensityTarget")
+    if isinstance(target, dict):
+        min_val = float(target.get("minValue", 0.0))
+        max_val = float(target.get("maxValue", 0.0))
+        if 0.0 < max_val <= 2.0:
+            min_val *= 100.0
+            max_val *= 100.0
+        return min_val, max_val, step.get(f"{key_prefix}intensityClass", default_class)
+        
+    targets = step.get(f"{key_prefix}targets")
+    if isinstance(targets, list) and len(targets) > 0 and isinstance(targets[0], dict):
+        min_val = float(targets[0].get("minValue", 0.0))
+        max_val = float(targets[0].get("maxValue", 0.0))
+        if 0.0 < max_val <= 2.0:
+            min_val *= 100.0
+            max_val *= 100.0
+        return min_val, max_val, step.get(f"{key_prefix}intensityClass", default_class)
+        
+    min_val = step.get(f"{key_prefix}intensity_min")
+    max_val = step.get(f"{key_prefix}intensity_max")
+    if min_val is not None and max_val is not None:
+        min_val = float(min_val)
+        max_val = float(max_val)
+        if 0.0 < max_val <= 2.0:
+            min_val *= 100.0
+            max_val *= 100.0
+        return min_val, max_val, step.get(f"{key_prefix}intensityClass", default_class)
+        
+    for key in [f"{key_prefix}intensity", f"{key_prefix}target_pace", f"{key_prefix}target"]:
+        val = step.get(key)
+        if val is not None and not isinstance(val, (dict, list)):
+            val_str = str(val).strip().lower()
+            
+            # Check for training zone keywords FIRST
+            has_keyword = any(kw in val_str for kw in [
+                "facil", "suave", "base", "tempo", "ritmo", "sweet", "ss", 
+                "umbral", "threshold", "vo2", "5k", "10k", 
+                "z1", "z2", "z3", "z4", "z5", "z6", "recuper", "rest", "active"
+            ])
+            if has_keyword:
+                return _parse_intensity_from_text(val_str, default_class)
+
+            # Otherwise, check if it's a plain number
+            nums = re.findall(r"\d+\.?\d*", val_str)
+            if nums and not ":" in val_str:
+                val_num = float(nums[-1])
+                if 0.0 < val_num <= 2.0:
+                    val_num *= 100.0
+                return val_num * 0.9, val_num * 1.1, step.get(f"{key_prefix}intensityClass", default_class)
+            
+            return _parse_intensity_from_text(val_str, default_class)
+            
+    return _parse_intensity_from_text("", default_class)
+
+
+def _normalize_step(step: dict[str, Any]) -> dict[str, Any]:
+    """Helper to convert a step dictionary to simplified step format."""
+    name = step.get("name", "Step")
+    
+    # Determine default class based on type/name
+    default_intensity_class = step.get("intensityClass")
+    if default_intensity_class is None:
+        step_type = str(step.get("type", "")).lower()
+        step_name = str(step.get("name", "")).lower()
+        if "warmup" in step_type or "warmup" in step_name or "calent" in step_name:
+            default_intensity_class = "warmUp"
+        elif "cooldown" in step_type or "cooldown" in step_name or "calma" in step_name:
+            default_intensity_class = "coolDown"
+        elif "recovery" in step_type or "recuper" in step_name or "rest" in step_type or "rest" in step_name:
+            default_intensity_class = "rest"
+        else:
+            default_intensity_class = "active"
+
+    duration_seconds = _parse_duration(step)
+    intensity_min, intensity_max, intensity_class = _parse_intensity(step, default_class=default_intensity_class)
+
+    # Cadence Targets
+    cadence_min = None
+    cadence_max = None
+    targets = step.get("targets")
+    if isinstance(targets, list):
+        for tgt in targets:
+            if isinstance(tgt, dict) and tgt.get("unit") == "roundOrStridePerMinute":
+                cadence_min = tgt.get("minValue")
+                cadence_max = tgt.get("maxValue")
+                break
+    
+    if cadence_min is None:
+        cadence_min = step.get("cadence_min")
+    if cadence_max is None:
+        cadence_max = step.get("cadence_max")
+
+    # Normalize intensity class case
+    class_lower = str(intensity_class).lower()
+    if class_lower in ["warmup", "warm_up"]:
+        intensity_class = "warmUp"
+    elif class_lower in ["cooldown", "cool_down"]:
+        intensity_class = "coolDown"
+    elif class_lower in ["active", "work"]:
+        intensity_class = "active"
+    elif class_lower in ["rest", "recovery"]:
+        intensity_class = "rest"
+
+    normalized = {
+        "name": name,
+        "duration_seconds": duration_seconds,
+        "intensity_min": intensity_min,
+        "intensity_max": intensity_max,
+        "intensityClass": intensity_class,
+    }
+    if cadence_min is not None:
+        normalized["cadence_min"] = cadence_min
+    if cadence_max is not None:
+        normalized["cadence_max"] = cadence_max
+        
+    return normalized
+
+
+def normalize_structure(structure_data: dict[str, Any]) -> dict[str, Any]:
+    """Normalize native-like, simplified, or other structure formats into the simplified structure format."""
+    if not isinstance(structure_data, dict):
+        return {"steps": []}
+
+    primary_metric = structure_data.get("primaryIntensityMetric", "percentOfFtp")
+    raw_steps = structure_data.get("steps")
+    raw_structure = structure_data.get("structure")
+
+    steps_list = raw_steps if raw_steps is not None else raw_structure
+    if not isinstance(steps_list, list):
+        return {"steps": []}
+
+    normalized_steps = []
+    for block in steps_list:
+        if not isinstance(block, dict):
+            continue
+
+        block_type = str(block.get("type", "step")).lower()
+        has_steps = isinstance(block.get("steps"), list) and len(block.get("steps")) > 0
+
+        # Determine repetitions
+        reps = 1
+        length_val = block.get("length")
+        if isinstance(length_val, dict):
+            if length_val.get("unit") == "repetition":
+                reps = int(length_val.get("value", 1))
+        elif isinstance(length_val, (int, float)):
+            reps = int(length_val)
+        else:
+            reps_val = block.get("repeat", block.get("reps", block.get("value")))
+            if reps_val is not None:
+                try:
+                    reps = int(reps_val)
+                except (ValueError, TypeError):
+                    reps = 1
+
+        # Check if this represents a repetition/interval block
+        is_rep = (block_type == "repetition") or (
+            block_type == "interval" and (
+                "repeat" in block or "reps" in block or 
+                "recovery_seconds" in block or "recovery_minutes" in block
+            )
+        ) or (has_steps and reps > 1)
+
+        if is_rep:
+            # Check if this is Claude's flat interval definition with inline recovery
+            has_inline_recovery = "recovery_seconds" in block or "recovery_minutes" in block
+            
+            if has_inline_recovery and "steps" not in block:
+                # Reconstruct inner steps for active and recovery phase
+                active_step = {
+                    "name": block.get("name", "Intervalo"),
+                    "duration_seconds": _parse_duration(block),
+                    "intensity": block.get("intensity"),
+                    "target_pace": block.get("target_pace"),
+                    "intensityClass": "active"
+                }
+                
+                recovery_step = {
+                    "name": "Recuperación",
+                    "duration_seconds": _parse_duration(block, key_prefix="recovery_"),
+                    "intensity": block.get("recovery_target") or block.get("recovery_intensity"),
+                    "intensityClass": "rest"
+                }
+                
+                inner_steps = [_normalize_step(active_step), _normalize_step(recovery_step)]
+            else:
+                inner_steps = []
+                for step in block.get("steps", []):
+                    if not isinstance(step, dict):
+                        continue
+                    inner_steps.append(_normalize_step(step))
+
+            normalized_steps.append({
+                "type": "repetition",
+                "reps": reps,
+                "steps": inner_steps
+            })
+        else:
+            if has_steps:
+                # This is a container block with reps == 1, extract and normalize inner steps
+                for step in block.get("steps", []):
+                    if not isinstance(step, dict):
+                        continue
+                    normalized_steps.append(_normalize_step(step))
+            else:
+                normalized_steps.append(_normalize_step(block))
+
+    return {
+        "primaryIntensityMetric": primary_metric,
+        "steps": normalized_steps
+    }
+
+
+def build_wire_structure(structure_data: dict[str, Any]) -> dict[str, Any]:
+    """Build the TrainingPeaks wire structure and polyline from simplified structure_data."""
+    primary_metric = structure_data.get("primaryIntensityMetric", "percentOfFtp")
+    steps = structure_data.get("steps", [])
+    
+    # Compute total duration in seconds
+    total_seconds = 0
+    for block in steps:
+        if block.get("type") == "repetition":
+            reps = block.get("reps", 1)
+            sub_steps = block.get("steps", [])
+            block_sec = sum(s.get("duration_seconds", 0) for s in sub_steps)
+            total_seconds += block_sec * reps
+        else:
+            total_seconds += block.get("duration_seconds", 0)
+            
+    wire_blocks = []
+    cumulative_seconds = 0
+    
+    for block in steps:
+        block_type = block.get("type", "step")
+        if block_type == "repetition":
+            reps = block.get("reps", 1)
+            sub_steps = block.get("steps", [])
+            block_sec = sum(s.get("duration_seconds", 0) for s in sub_steps)
+            begin = cumulative_seconds
+            end = cumulative_seconds + (block_sec * reps)
+            
+            inner_steps = []
+            for s in sub_steps:
+                targets = [{"minValue": s.get("intensity_min", 0.0), "maxValue": s.get("intensity_max", 0.0)}]
+                if s.get("cadence_min") is not None and s.get("cadence_max") is not None:
+                    targets.append({
+                        "minValue": s.get("cadence_min"),
+                        "maxValue": s.get("cadence_max"),
+                        "unit": "roundOrStridePerMinute"
+                    })
+                inner_steps.append({
+                    "name": s.get("name", "Interval"),
+                    "type": "step",
+                    "length": {"value": s.get("duration_seconds", 0), "unit": "second"},
+                    "targets": targets,
+                    "intensityClass": s.get("intensityClass", "active"),
+                    "openDuration": False
+                })
+                
+            wire_blocks.append({
+                "type": "repetition",
+                "length": {"value": reps, "unit": "repetition"},
+                "steps": inner_steps,
+                "begin": begin,
+                "end": end
+            })
+            cumulative_seconds = end
+        else:
+            # Single step
+            dur = block.get("duration_seconds", 0)
+            begin = cumulative_seconds
+            end = cumulative_seconds + dur
+            
+            targets = [{"minValue": block.get("intensity_min", 0.0), "maxValue": block.get("intensity_max", 0.0)}]
+            if block.get("cadence_min") is not None and block.get("cadence_max") is not None:
+                targets.append({
+                    "minValue": block.get("cadence_min"),
+                    "maxValue": block.get("cadence_max"),
+                    "unit": "roundOrStridePerMinute"
+                })
+                
+            wire_step = {
+                "name": block.get("name", "Step"),
+                "type": "step",
+                "length": {"value": dur, "unit": "second"},
+                "targets": targets,
+                "intensityClass": block.get("intensityClass", "active"),
+                "openDuration": False
+            }
+            
+            wire_blocks.append({
+                "type": "step",
+                "length": {"value": 1, "unit": "repetition"},
+                "steps": [wire_step],
+                "begin": begin,
+                "end": end
+            })
+            cumulative_seconds = end
+            
+    # Build polyline
+    polyline = []
+    poly_cumulative = 0
+    for block in steps:
+        if block.get("type") == "repetition":
+            reps = block.get("reps", 1)
+            sub_steps = block.get("steps", [])
+            for _ in range(reps):
+                for s in sub_steps:
+                    t_start = poly_cumulative / total_seconds if total_seconds > 0 else 0
+                    poly_cumulative += s.get("duration_seconds", 0)
+                    t_end = poly_cumulative / total_seconds if total_seconds > 0 else 0
+                    intensity = s.get("intensity_max", 0.0) / 100.0
+                    _polyline_bar(t_start, t_end, intensity, polyline)
+        else:
+            t_start = poly_cumulative / total_seconds if total_seconds > 0 else 0
+            poly_cumulative += block.get("duration_seconds", 0)
+            t_end = poly_cumulative / total_seconds if total_seconds > 0 else 0
+            intensity = block.get("intensity_max", 0.0) / 100.0
+            _polyline_bar(t_start, t_end, intensity, polyline)
+            
+    # Compute TSS and IF (intensity factor)
+    weighted_sum = 0.0
+    for block in steps:
+        if block.get("type") == "repetition":
+            reps = block.get("reps", 1)
+            sub_steps = block.get("steps", [])
+            for _ in range(reps):
+                for s in sub_steps:
+                    midpoint = (s.get("intensity_min", 0.0) + s.get("intensity_max", 0.0)) / 2.0
+                    weighted_sum += s.get("duration_seconds", 0) * (midpoint ** 4)
+        else:
+            midpoint = (block.get("intensity_min", 0.0) + block.get("intensity_max", 0.0)) / 2.0
+            weighted_sum += block.get("duration_seconds", 0) * (midpoint ** 4)
+            
+    intensity_factor = 0.0
+    tss = 0.0
+    if total_seconds > 0:
+        intensity_factor = (weighted_sum / total_seconds) ** 0.25 / 100.0
+        tss = (total_seconds * (intensity_factor ** 2) * 100.0) / 3600.0
+        
+    return {
+        "structure": {
+            "structure": wire_blocks,
+            "polyline": polyline,
+            "primaryLengthMetric": "duration",
+            "primaryIntensityMetric": primary_metric,
+            "primaryIntensityTargetOrRange": "range"
+        },
+        "duration_minutes": total_seconds / 60.0,
+        "tss": round(tss, 1),
+        "intensity_factor": round(intensity_factor, 3)
+    }
+
+
+class LoginFormParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.in_form = False
+        self.verification_token = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs_dict = dict(attrs)
+        if tag == "form" and attrs_dict.get("name") == "login-form":
+            self.in_form = True
+        
+        if self.in_form and tag == "input":
+            if attrs_dict.get("name") == "__RequestVerificationToken":
+                self.verification_token = attrs_dict.get("value")
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.in_form = False
+
+
+class TPClient:
+
+    """A lightweight, self-contained TrainingPeaks API client."""
+    
+    # Class-level cache to persist across instances within the server process
+    _cached_token: str | None = None
+    _token_expiry: float = 0.0
+    _cached_athlete_id: int | None = None
+    _cached_email: str | None = None
+    _cached_name: str | None = None
+
+    def __init__(self):
+        # Read the session cookie from the environment
+        self.cookie = os.environ.get("TP_AUTH_COOKIE")
+
+    @property
+    def email(self) -> str | None:
+        return TPClient._cached_email
+
+    @property
+    def name(self) -> str | None:
+        return TPClient._cached_name
+
+    @property
+    def athlete_id(self) -> int | None:
+        return TPClient._cached_athlete_id
+
+
+
+    async def _login_and_get_cookie(self) -> str:
+        """Log in to TrainingPeaks using username/password and return the Production_tpAuth cookie."""
+        username = os.environ.get("TP_USERNAME")
+        password = os.environ.get("TP_PASSWORD")
+        if not username or not password:
+            raise ValueError(
+                "TrainingPeaks session cookie (TP_AUTH_COOKIE) is expired/missing, and "
+                "TP_USERNAME / TP_PASSWORD are not configured in the environment."
+            )
+
+        logger.info("Attempting automatic login for user '%s'...", username)
+        
+        login_url = "https://home.trainingpeaks.com/login"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.5",
+            "Origin": "https://home.trainingpeaks.com",
+            "Referer": "https://home.trainingpeaks.com/login"
+        }
+
+        async with httpx.AsyncClient(headers=headers, follow_redirects=False, timeout=15.0) as client:
+            # 1. GET initial cookies and token
+            get_response = await client.get(login_url)
+            if get_response.status_code != 200:
+                raise ValueError(f"Failed to load login page: HTTP {get_response.status_code}")
+                
+            # Parse token
+            parser = LoginFormParser()
+            parser.feed(get_response.text)
+            token = parser.verification_token
+            if not token:
+                raise ValueError("Could not find __RequestVerificationToken on TrainingPeaks login page.")
+
+            # 2. POST login form
+            data = {
+                "__RequestVerificationToken": token,
+                "CaptchaHidden": "true",
+                "CaptchaToken": "",
+                "Attempts": "",
+                "SelectedMfaMethod": "",
+                "Username": username,
+                "Password": password
+            }
+            
+            post_response = await client.post(login_url, data=data)
+            
+            # Check cookies
+            tp_auth = client.cookies.get("Production_tpAuth")
+            if tp_auth:
+                logger.info("Automatic login succeeded. New cookie retrieved.")
+                return tp_auth
+                
+            # Check for error message
+            if "incorrect" in post_response.text.lower() or "no es correcto" in post_response.text.lower() or "error" in post_response.text.lower():
+                raise ValueError("Login failed: Invalid TrainingPeaks username or password.")
+                
+            raise ValueError(f"Login failed: Did not receive Production_tpAuth cookie (HTTP {post_response.status_code}).")
+
+    async def _get_token(self) -> str:
+        """Exchange the session cookie for a short-lived bearer token."""
+        now = time.time()
+        if TPClient._cached_token and now < TPClient._token_expiry:
+            return TPClient._cached_token
+
+        # Check if cookie is missing or if we need to log in
+        if not self.cookie or not self.cookie.strip():
+            # Try automatic login first if credentials exist
+            if os.environ.get("TP_USERNAME") and os.environ.get("TP_PASSWORD"):
+                try:
+                    self.cookie = await self._login_and_get_cookie()
+                except Exception as e:
+                    raise ValueError(f"Automatic login failed: {e}")
+            else:
+                raise ValueError(
+                    "TrainingPeaks session cookie (TP_AUTH_COOKIE) not found in the environment. "
+                    "Please configure TP_AUTH_COOKIE or TP_USERNAME and TP_PASSWORD env variables."
+                )
+
+        headers = {
+            "Cookie": f"Production_tpAuth={self.cookie.strip()}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            logger.info("Exchanging cookie for access token...")
+            response = await client.get(f"{TP_API_BASE}/users/v3/token", headers=headers)
+            if response.status_code != 200:
+                # If cookie was expired/invalid, try automatic login as fallback
+                if os.environ.get("TP_USERNAME") and os.environ.get("TP_PASSWORD"):
+                    logger.warning("Session cookie expired (HTTP %s). Retrying with automatic login...", response.status_code)
+                    try:
+                        self.cookie = await self._login_and_get_cookie()
+                        # Retry exchange with new cookie
+                        headers["Cookie"] = f"Production_tpAuth={self.cookie.strip()}"
+                        response = await client.get(f"{TP_API_BASE}/users/v3/token", headers=headers)
+                        if response.status_code == 200:
+                            data = response.json()
+                            token_info = data.get("token", {})
+                            token = token_info.get("access_token")
+                            expires_in = token_info.get("expires_in", 3600)
+                            TPClient._cached_token = token
+                            TPClient._token_expiry = now + expires_in - 300
+                            logger.info("Access token successfully cached after auto-login.")
+                            return token
+                    except Exception as e:
+                        raise ValueError(f"Automatic login failed during retry: {e}")
+
+                raise ValueError(
+                    f"Authentication failed. TrainingPeaks returned status code {response.status_code}. "
+                    "Please verify that your session cookie is correct and not expired."
+                )
+
+            data = response.json()
+            token_info = data.get("token", {})
+            token = token_info.get("access_token")
+            if not token:
+                raise ValueError("Token response did not contain an access_token.")
+
+            expires_in = token_info.get("expires_in", 3600)
+            TPClient._cached_token = token
+            # Cache for expires_in minus 5 minutes buffer
+            TPClient._token_expiry = now + expires_in - 300
+            logger.info("Access token successfully cached.")
+            return token
+
+    async def _get_auth_headers(self) -> dict[str, str]:
+        token = await self._get_token()
+        return {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+
+    async def ensure_athlete_id(self) -> int:
+        """Get the athlete's ID (personId) and store profile info."""
+        if TPClient._cached_athlete_id:
+            return TPClient._cached_athlete_id
+
+        headers = await self._get_auth_headers()
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            logger.info("Resolving athlete ID from profile...")
+            response = await client.get(f"{TP_API_BASE}/users/v3/user", headers=headers)
+            if response.status_code != 200:
+                raise ValueError(f"Failed to fetch user profile: HTTP {response.status_code}")
+
+            user_data = response.json().get("user", {})
+            athlete_id = user_data.get("personId")
+            TPClient._cached_email = user_data.get("email")
+            first = user_data.get("firstName", "")
+            last = user_data.get("lastName", "")
+            TPClient._cached_name = user_data.get("fullName") or f"{first} {last}".strip()
+
+            if not athlete_id:
+                # Try fallback to athletes list
+                athletes = user_data.get("athletes", [])
+                if athletes:
+                    athlete_id = athletes[0].get("athleteId")
+
+            if not athlete_id:
+                raise ValueError("Could not find athlete ID (personId) in user profile.")
+
+            TPClient._cached_athlete_id = athlete_id
+            logger.info("Athlete ID resolved: %s", athlete_id)
+            return athlete_id
+
+    async def get_profile(self) -> dict[str, Any]:
+        """Fetch athlete profile info."""
+        await self.ensure_athlete_id()
+        headers = await self._get_auth_headers()
+        
+        is_premium = False
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.get(f"{TP_API_BASE}/users/v3/user", headers=headers)
+            if response.status_code == 200:
+                user_data = response.json().get("user", {})
+                is_premium = user_data.get("settings", {}).get("account", {}).get("isPremium", False)
+
+        return {
+            "athlete_id": TPClient._cached_athlete_id,
+            "name": TPClient._cached_name,
+            "email": TPClient._cached_email,
+            "account_type": "premium" if is_premium else "basic",
+        }
+
+    async def get_workouts(
+        self, start_date: str, end_date: str, workout_filter: str = "all"
+    ) -> dict[str, Any]:
+        """Fetch workouts within a date range."""
+        athlete_id = await self.ensure_athlete_id()
+        headers = await self._get_auth_headers()
+
+        endpoint = f"{TP_API_BASE}/fitness/v6/athletes/{athlete_id}/workouts/{start_date}/{end_date}"
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            logger.info("Fetching workouts from %s to %s...", start_date, end_date)
+            response = await client.get(endpoint, headers=headers)
+            if response.status_code != 200:
+                return {
+                    "isError": True,
+                    "error_code": "API_ERROR",
+                    "message": f"Failed to get workouts: HTTP {response.status_code} - {response.text}",
+                }
+
+            data = response.json()
+            workouts = data if isinstance(data, list) else []
+
+            workout_dicts = []
+            for w in workouts:
+                w_id = w.get("workoutId")
+                w_day = w.get("workoutDay", "")
+                if "T" in w_day:
+                    w_day = w_day.split("T")[0]
+
+                title = w.get("title")
+                sport = w.get("workoutTypeFamilyId")
+                duration_planned = w.get("totalTimePlanned")
+                duration_actual = w.get("totalTime")
+                tss_planned = w.get("tssPlanned")
+                tss_actual = w.get("tssActual")
+                tss = tss_actual if tss_actual is not None else tss_planned
+
+                # Determine completion status
+                is_completed = (w.get("completed") is True) or (
+                    duration_actual is not None and duration_actual > 0
+                )
+                
+                if workout_filter == "planned" and is_completed:
+                    continue
+                if workout_filter == "completed" and not is_completed:
+                    continue
+
+                workout_dicts.append({
+                    "id": str(w_id) if w_id is not None else None,
+                    "date": w_day,
+                    "title": title,
+                    "type": "completed" if is_completed else "planned",
+                    "sport": sport,
+                    "duration_planned": duration_planned,
+                    "duration_actual": duration_actual,
+                    "distance_planned_km": (w.get("distancePlanned") / 1000.0)
+                    if w.get("distancePlanned") is not None
+                    else None,
+                    "distance_actual_km": (w.get("distance") / 1000.0)
+                    if w.get("distance") is not None
+                    else None,
+                    "tss": tss,
+                    "tss_planned": tss_planned,
+                    "tss_actual": tss_actual,
+                    "description": w.get("description"),
+                })
+
+            return {
+                "workouts": workout_dicts,
+                "count": len(workout_dicts),
+                "date_range": {"start": start_date, "end": end_date},
+            }
+
+    async def get_fitness(
+        self,
+        days: int = 90,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        atl_constant: int = 7,
+        ctl_constant: int = 42,
+    ) -> dict[str, Any]:
+        """Fetch fitness/fatigue/form data (CTL, ATL, TSB)."""
+        athlete_id = await self.ensure_athlete_id()
+        headers = await self._get_auth_headers()
+
+        if start_date and end_date:
+            query_start = start_date
+            query_end = end_date
+            query_days = (
+                datetime.strptime(end_date, "%Y-%m-%d") - datetime.strptime(start_date, "%Y-%m-%d")
+            ).days
+        else:
+            query_end_dt = date.today()
+            query_start_dt = query_end_dt - timedelta(days=days)
+            query_start = query_start_dt.isoformat()
+            query_end = query_end_dt.isoformat()
+            query_days = days
+
+        endpoint = f"{TP_API_BASE}/fitness/v1/athletes/{athlete_id}/reporting/performancedata/{query_start}/{query_end}"
+        body = {
+            "atlConstant": atl_constant,
+            "atlStart": 0,
+            "ctlConstant": ctl_constant,
+            "ctlStart": 0,
+            "workoutTypes": [],
+        }
+
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            logger.info("Fetching fitness data from %s to %s...", query_start, query_end)
+            response = await client.post(endpoint, json=body, headers=headers)
+            if response.status_code != 200:
+                return {
+                    "isError": True,
+                    "error_code": "API_ERROR",
+                    "message": f"Failed to get fitness data: HTTP {response.status_code} - {response.text}",
+                }
+
+            data = response.json()
+            daily_data = []
+            for entry in data:
+                workout_day = entry.get("workoutDay", "")
+                if "T" in workout_day:
+                    workout_day = workout_day.split("T")[0]
+                daily_data.append({
+                    "date": workout_day,
+                    "tss": entry.get("tssActual", 0),
+                    "ctl": round(entry.get("ctl", 0), 1),
+                    "atl": round(entry.get("atl", 0), 1),
+                    "tsb": round(entry.get("tsb", 0), 1),
+                })
+
+            current = None
+            if daily_data:
+                latest = daily_data[-1]
+                tsb = latest["tsb"]
+                if tsb > 25:
+                    status = "Very Fresh (detraining risk)"
+                elif tsb > 10:
+                    status = "Fresh (race ready)"
+                elif tsb > 0:
+                    status = "Neutral (normal training)"
+                elif tsb > -10:
+                    status = "Tired (absorbing training)"
+                elif tsb > -25:
+                    status = "Very Tired (high fatigue)"
+                else:
+                    status = "Exhausted (overreaching risk)"
+
+                current = {
+                    "ctl": latest["ctl"],
+                    "atl": latest["atl"],
+                    "tsb": latest["tsb"],
+                    "fitness_status": status,
+                }
+
+            return {
+                "start_date": query_start,
+                "end_date": query_end,
+                "days": query_days,
+                "current": current,
+                "daily_data": daily_data,
+            }
+
+    async def get_weekly_summary(self, week_of: str | None = None) -> dict[str, Any]:
+        """Fetch weekly summary of workouts and fitness."""
+        if week_of:
+            try:
+                ref_date = datetime.strptime(week_of, "%Y-%m-%d").date()
+            except ValueError:
+                return {
+                    "isError": True,
+                    "error_code": "VALIDATION_ERROR",
+                    "message": "Invalid date format. Expected YYYY-MM-DD.",
+                }
+        else:
+            ref_date = date.today()
+
+        # Monday to Sunday bounds
+        monday = ref_date - timedelta(days=ref_date.weekday())
+        sunday = monday + timedelta(days=6)
+
+        monday_str = monday.isoformat()
+        sunday_str = sunday.isoformat()
+
+        logger.info("Generating weekly summary for week of %s (%s to %s)...", ref_date, monday_str, sunday_str)
+        workouts_task = self.get_workouts(monday_str, sunday_str, "all")
+        fitness_task = self.get_fitness(start_date=monday_str, end_date=sunday_str)
+
+        workouts_result, fitness_result = await asyncio.gather(workouts_task, fitness_task)
+
+        total_tss = 0.0
+        total_duration_hours = 0.0
+        workout_count = 0
+
+        if not workouts_result.get("isError"):
+            for w in workouts_result.get("workouts", []):
+                workout_count += 1
+                tss = w.get("tss")
+                if tss is not None:
+                    total_tss += tss
+                dur = w.get("duration_actual") or w.get("duration_planned")
+                if dur is not None:
+                    # In TrainingPeaks API, totalTime/totalTimePlanned is already in fractional hours.
+                    total_duration_hours += dur
+
+
+        end_of_week_fitness = None
+        if not fitness_result.get("isError"):
+            daily_data = fitness_result.get("daily_data", [])
+            if daily_data:
+                end_of_week_fitness = daily_data[-1]
+
+        return {
+            "week": {"start": monday_str, "end": sunday_str},
+            "workouts": workouts_result.get("workouts", []) if not workouts_result.get("isError") else [],
+            "workout_count": workout_count,
+            "total_tss": round(total_tss, 1),
+            "total_duration_hours": round(total_duration_hours, 2),
+            "fitness": end_of_week_fitness,
+        }
+
+    async def create_workout(
+        self,
+        date_str: str,
+        sport: str,
+        title: str,
+        duration_minutes: float | None = None,
+        distance_km: float | None = None,
+        tss_planned: float | None = None,
+        description: str | None = None,
+        structure: dict[str, Any] | str | None = None,
+    ) -> dict[str, Any]:
+        """Create a planned workout on TrainingPeaks calendar."""
+        athlete_id = await self.ensure_athlete_id()
+        headers = await self._get_auth_headers()
+
+        if sport not in SPORT_TYPE_MAP:
+            return {
+                "isError": True,
+                "error_code": "VALIDATION_ERROR",
+                "message": f"Invalid sport type: '{sport}'. Valid types are: {', '.join(SPORT_TYPE_MAP.keys())}",
+            }
+        
+        family_id, type_id = SPORT_TYPE_MAP[sport]
+
+        # Parse date and time
+        if "T" in date_str:
+            try:
+                dt = datetime.fromisoformat(date_str)
+                workout_day = f"{dt.date().isoformat()}T00:00:00"
+                start_time_planned = dt.isoformat(timespec="seconds")
+            except ValueError:
+                workout_day = f"{date_str.split('T')[0]}T00:00:00"
+                start_time_planned = None
+        else:
+            workout_day = f"{date_str}T00:00:00"
+            start_time_planned = None
+
+        # Build structure if provided
+        wire_structure = None
+        computed_duration = None
+        computed_tss = None
+        computed_if = None
+        
+        if structure:
+            if isinstance(structure, str):
+                import json
+                try:
+                    structure_data = json.loads(structure)
+                except ValueError as e:
+                    return {
+                        "isError": True,
+                        "error_code": "VALIDATION_ERROR",
+                        "message": f"Invalid JSON in structure: {e}"
+                    }
+            else:
+                structure_data = structure
+
+            try:
+                normalized_structure = normalize_structure(structure_data)
+                struct_res = build_wire_structure(normalized_structure)
+                wire_structure = struct_res["structure"]
+                computed_duration = struct_res["duration_minutes"]
+                computed_tss = struct_res["tss"]
+                computed_if = struct_res["intensity_factor"]
+            except Exception as e:
+                return {
+                    "isError": True,
+                    "error_code": "VALIDATION_ERROR",
+                    "message": f"Failed to build structured workout: {e}"
+                }
+
+        effective_duration = duration_minutes if duration_minutes is not None else computed_duration
+        effective_tss = tss_planned if tss_planned is not None else computed_tss
+        effective_if = computed_if if tss_planned is None else None
+
+        payload = {
+            "athleteId": athlete_id,
+            "workoutDay": workout_day,
+            "workoutTypeFamilyId": family_id,
+            "workoutTypeValueId": type_id,
+            "title": title,
+        }
+
+        if start_time_planned:
+            payload["startTimePlanned"] = start_time_planned
+        if effective_duration is not None:
+            payload["totalTimePlanned"] = effective_duration / 60.0
+        if distance_km is not None:
+            payload["distancePlanned"] = distance_km * 1000.0
+        if effective_tss is not None:
+            payload["tssPlanned"] = effective_tss
+        if effective_if is not None:
+            payload["ifPlanned"] = effective_if
+        if wire_structure is not None:
+            import json
+            payload["structure"] = json.dumps(wire_structure)
+        if description is not None:
+            payload["description"] = description
+
+
+        endpoint = f"{TP_API_BASE}/fitness/v6/athletes/{athlete_id}/workouts"
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            logger.info("Creating workout '%s' on %s...", title, date_str)
+            response = await client.post(endpoint, json=payload, headers=headers)
+            if response.status_code not in [200, 201]:
+                return {
+                    "isError": True,
+                    "error_code": "API_ERROR",
+                    "message": f"Failed to create workout: HTTP {response.status_code} - {response.text}",
+                }
+            
+            return {
+                "success": True,
+                "workout": response.json(),
+            }
+
+    async def delete_workout(self, workout_id: str) -> dict[str, Any]:
+        """Delete a planned workout on TrainingPeaks calendar."""
+        athlete_id = await self.ensure_athlete_id()
+        headers = await self._get_auth_headers()
+        endpoint = f"{TP_API_BASE}/fitness/v6/athletes/{athlete_id}/workouts/{workout_id}"
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            logger.info("Deleting workout ID %s...", workout_id)
+            response = await client.delete(endpoint, headers=headers)
+            if response.status_code not in [200, 204]:
+                return {
+                    "isError": True,
+                    "error_code": "API_ERROR",
+                    "message": f"Failed to delete workout: HTTP {response.status_code} - {response.text}",
+                }
+            return {"success": True, "workout_id": workout_id}
+
+    async def get_workout_comments(self, workout_id: str) -> dict[str, Any]:
+        """Fetch comments for a specific workout."""
+        athlete_id = await self.ensure_athlete_id()
+        headers = await self._get_auth_headers()
+        endpoint = f"{TP_API_BASE}/fitness/v6/athletes/{athlete_id}/workouts/{workout_id}"
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            logger.info("Fetching comments for workout ID %s...", workout_id)
+            response = await client.get(endpoint, headers=headers)
+            if response.status_code != 200:
+                return {
+                    "isError": True,
+                    "error_code": "API_ERROR",
+                    "message": f"Failed to get workout details: HTTP {response.status_code} - {response.text}",
+                }
+            data = response.json()
+            comments = data.get("workoutComments") or []
+            return {
+                "comments": comments,
+                "count": len(comments),
+            }
+
+    async def add_workout_comment(self, workout_id: str, comment: str) -> dict[str, Any]:
+        """Add a comment to a specific workout."""
+        athlete_id = await self.ensure_athlete_id()
+        headers = await self._get_auth_headers()
+        
+        # POST comment via v2 API
+        post_endpoint = f"{TP_API_BASE}/fitness/v2/athletes/{athlete_id}/workouts/{workout_id}/comments"
+        payload = {"value": comment.strip()}
+        
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            logger.info("Adding comment to workout ID %s...", workout_id)
+            post_response = await client.post(post_endpoint, json=payload, headers=headers)
+            if post_response.status_code not in [200, 201, 204]:
+                return {
+                    "isError": True,
+                    "error_code": "API_ERROR",
+                    "message": f"Failed to add comment: HTTP {post_response.status_code} - {post_response.text}",
+                }
+                
+            # Get updated comments via v6 API
+            get_endpoint = f"{TP_API_BASE}/fitness/v6/athletes/{athlete_id}/workouts/{workout_id}"
+            get_response = await client.get(get_endpoint, headers=headers)
+            if get_response.status_code != 200:
+                return {
+                    "success": True,
+                    "message": "Comment added, but failed to fetch updated comment list.",
+                    "comments": [],
+                    "count": 0,
+                    "comments_fetch_failed": True,
+                }
+                
+            data = get_response.json()
+            comments = data.get("workoutComments") or []
+            return {
+                "success": True,
+                "message": "Comment added.",
+                "comments": comments,
+                "count": len(comments),
+            }
+
+# Define the server
 server = Server("trainingpeaks-mcp")
 
-STRUCTURE_DESCRIPTION = (
-    "Interval structure as a JSON object or string."
-    ' Format: {"steps": [...], "primaryIntensityMetric":'
-    ' "percentOfFtp"|"percentOfThresholdHr"|"percentOfThresholdPace"}.'
-    " Each step is either a single interval or a repetition block."
-    ' SINGLE STEP: {"name": "Endurance", "duration_seconds": 1200,'
-    ' "intensity_min": 65, "intensity_max": 75,'
-    ' "intensityClass": "active"}.'
-    ' REPETITION BLOCK: {"type": "repetition", "reps": 5, "steps": ['
-    '{"name": "VO2max", "duration_seconds": 180,'
-    ' "intensity_min": 106, "intensity_max": 120,'
-    ' "intensityClass": "active"},'
-    ' {"name": "Spin", "duration_seconds": 180,'
-    ' "intensity_min": 40, "intensity_max": 50,'
-    ' "intensityClass": "rest"}]}.'
-    " FOR MULTIPLE SETS separated by longer recovery, alternate"
-    " repetition blocks with single rest steps:"
-    ' [{"type": "repetition", "reps": 4, "steps": [...]},'
-    ' {"name": "Block Recovery", "duration_seconds": 600,'
-    ' "intensity_min": 45, "intensity_max": 55,'
-    ' "intensityClass": "rest"},'
-    ' {"type": "repetition", "reps": 4, "steps": [...]}].'
-    " intensityClass values: warmUp, active (work intervals),"
-    " rest (all recovery), coolDown, other."
-    " Intensity values are % of threshold (FTP/HR/pace)."
-    " Optional per-step: cadence_min, cadence_max (rpm)."
-)
-RAW_STRUCTURE_DESCRIPTION = (
-    "Native TrainingPeaks structured workout payload in builder format. "
-    "Use this only when you already have a TP structure object with keys like "
-    "structure, polyline, primaryLengthMetric, primaryIntensityMetric, and "
-    "primaryIntensityTargetOrRange."
-)
-
-
-# ---------------------------------------------------------------------------
-# Tool definitions
-# ---------------------------------------------------------------------------
+# Tool metadata
 TOOLS = [
-    # --- Auth & Profile ---
-    Tool(
-        name="tp_auth_status",
-        description="Check auth status. Use only when other tools return auth errors.",
-        inputSchema={"type": "object", "properties": {}, "required": []},
-    ),
     Tool(
         name="tp_get_profile",
-        description="Get athlete profile. Rarely needed - other tools work without it.",
+        description="Get athlete profile information from TrainingPeaks (athlete ID, name, email, account type).",
         inputSchema={"type": "object", "properties": {}, "required": []},
     ),
     Tool(
-        name="tp_refresh_auth",
-        description="Refresh auth by extracting cookie from user's browser. Use when other tools return auth errors.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "browser": {
-                    "type": "string",
-                    "enum": ["auto", "chrome", "firefox", "safari", "edge"],
-                    "description": "Browser to extract from. Use 'auto' to try all.",
-                    "default": "auto",
-                },
-            },
-            "required": [],
-        },
-    ),
-    # --- Workouts ---
-    Tool(
         name="tp_get_workouts",
-        description="List workouts in date range. Query only days needed. Max 90 days.",
+        description="List planned and completed workouts from TrainingPeaks in a date range (ISO format YYYY-MM-DD). Maximum range is 90 days.",
         inputSchema={
             "type": "object",
             "properties": {
-                "start_date": {"type": "string", "description": "YYYY-MM-DD"},
-                "end_date": {"type": "string", "description": "YYYY-MM-DD"},
-                "type": {
+                "start_date": {"type": "string", "description": "Start date (YYYY-MM-DD)"},
+                "end_date": {"type": "string", "description": "End date (YYYY-MM-DD)"},
+                "workout_filter": {
                     "type": "string",
                     "enum": ["all", "planned", "completed"],
-                    "description": "Filter: all, planned, or completed",
+                    "description": "Filter by status: all, planned, or completed",
                     "default": "all",
                 },
             },
@@ -182,1193 +1169,210 @@ TOOLS = [
         },
     ),
     Tool(
-        name="tp_get_workout",
-        description="Get workout details by ID. Use after tp_get_workouts.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "workout_id": {"type": "string", "description": "Workout ID"},
-            },
-            "required": ["workout_id"],
-        },
-    ),
-    Tool(
-        name="tp_create_workout",
-        description=(
-            "Create a planned workout with optional simplified interval structure "
-            "or native TrainingPeaks structured_workout payload. Duration is "
-            "auto-computed only from simplified structure when not provided."
-        ),
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "date": {"type": "string", "description": "YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS"},
-                "sport": {"type": "string", "enum": list(SPORT_TYPE_MAP.keys())},
-                "title": {"type": "string", "description": "Workout title"},
-                "duration_minutes": {
-                    "type": "integer",
-                    "description": "Planned duration in minutes (optional if structure provided)",
-                },
-                "description": {"type": "string", "description": "Optional description"},
-                "distance_km": {"type": "number", "description": "Optional distance in km"},
-                "tss_planned": {"type": "number", "description": "Optional planned TSS"},
-                "structure": {
-                    "type": ["object", "string"],
-                    "description": STRUCTURE_DESCRIPTION,
-                },
-                "structured_workout": {
-                    "type": "object",
-                    "description": RAW_STRUCTURE_DESCRIPTION,
-                },
-                "subtype_id": {
-                    "type": "integer",
-                    "description": "Workout subtype ID from tp_get_workout_types",
-                },
-                "tags": {"type": "string", "description": "Optional comma-separated tags"},
-                "feeling": {"type": "integer", "description": "Feeling score 0-10"},
-                "rpe": {"type": "integer", "description": "RPE score 1-10"},
-            },
-            "required": ["date", "sport", "title"],
-        },
-    ),
-    Tool(
-        name="tp_update_workout",
-        description=(
-            "Update fields of an existing workout. Supports the same simplified "
-            "interval structure format as tp_create_workout plus an optional native "
-            "structured_workout payload, then fetches existing, merges, and saves."
-        ),
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "workout_id": {"type": "string", "description": "Workout ID"},
-                "sport": {"type": "string", "enum": list(SPORT_TYPE_MAP.keys())},
-                "subtype_id": {"type": "integer"},
-                "title": {"type": "string"},
-                "description": {"type": "string"},
-                "date": {"type": "string", "description": "YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS"},
-                "duration_minutes": {"type": "number"},
-                "distance_km": {"type": "number"},
-                "tss_planned": {"type": "number"},
-                "tags": {"type": "string"},
-                "athlete_comment": {"type": "string"},
-                "coach_comment": {"type": "string"},
-                "feeling": {"type": "integer", "description": "0-10"},
-                "rpe": {"type": "integer", "description": "1-10"},
-                "structure": {
-                    "type": ["object", "string"],
-                    "description": STRUCTURE_DESCRIPTION,
-                },
-                "structured_workout": {
-                    "type": "object",
-                    "description": RAW_STRUCTURE_DESCRIPTION,
-                },
-            },
-            "required": ["workout_id"],
-        },
-    ),
-    Tool(
-        name="tp_delete_workout",
-        description="Delete a workout.",
-        inputSchema={
-            "type": "object",
-            "properties": {"workout_id": {"type": "string"}},
-            "required": ["workout_id"],
-        },
-    ),
-    Tool(
-        name="tp_copy_workout",
-        description="Copy a workout to a new date. Copies structure, description, planned fields.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "workout_id": {"type": "string", "description": "Source workout ID"},
-                "target_date": {"type": "string", "description": "YYYY-MM-DD"},
-                "title": {"type": "string", "description": "Optional title override"},
-            },
-            "required": ["workout_id", "target_date"],
-        },
-    ),
-    Tool(
-        name="tp_reorder_workouts",
-        description="Reorder workouts on a given day.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "workout_ids": {
-                    "type": "array",
-                    "items": {"type": "integer"},
-                    "description": "Workout IDs in desired display order",
-                },
-            },
-            "required": ["workout_ids"],
-        },
-    ),
-    Tool(
-        name="tp_unpair_workout",
-        description=(
-            "Unpair a workout. Detaches the completed workout file from the "
-            "planned workout, creating two separate workouts. No data is lost."
-        ),
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "workout_id": {
-                    "type": "string",
-                    "description": "The ID of the paired workout to unpair.",
-                },
-            },
-            "required": ["workout_id"],
-        },
-    ),
-    Tool(
-        name="tp_pair_workout",
-        description=(
-            "Pair a completed workout with a planned workout. Attaches the "
-            "completed data to the planned workout, merging them into one."
-        ),
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "completed_workout_id": {
-                    "type": "string",
-                    "description": "The ID of the completed (actual) workout.",
-                },
-                "planned_workout_id": {
-                    "type": "string",
-                    "description": "The ID of the planned workout to pair with.",
-                },
-            },
-            "required": ["completed_workout_id", "planned_workout_id"],
-        },
-    ),
-    Tool(
-        name="tp_get_workout_comments",
-        description="Get comments on a workout.",
-        inputSchema={
-            "type": "object",
-            "properties": {"workout_id": {"type": "string"}},
-            "required": ["workout_id"],
-        },
-    ),
-    Tool(
-        name="tp_add_workout_comment",
-        description="Add a comment to a workout.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "workout_id": {"type": "string"},
-                "comment": {"type": "string"},
-            },
-            "required": ["workout_id", "comment"],
-        },
-    ),
-    Tool(
-        name="tp_get_workout_note",
-        description="Get the private workout note for a workout.",
-        inputSchema={
-            "type": "object",
-            "properties": {"workout_id": {"type": "string"}},
-            "required": ["workout_id"],
-        },
-    ),
-    Tool(
-        name="tp_set_workout_note",
-        description="Set or update the private workout note for a workout.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "workout_id": {"type": "string"},
-                "note": {"type": "string", "description": "Private note text. Use empty string to clear."},
-            },
-            "required": ["workout_id", "note"],
-        },
-    ),
-    # --- Workout Files ---
-    Tool(
-        name="tp_upload_workout_file",
-        description="Upload a workout file (.fit, .tcx, .gpx) to an existing workout.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "workout_id": {"type": "string", "description": "Workout ID"},
-                "file_path": {"type": "string", "description": "Path to file on disk"},
-                "file_data_base64": {"type": "string", "description": "Base64-encoded file bytes"},
-                "workout_day": {
-                    "type": "string",
-                    "description": "YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS. Auto-fetched if omitted.",
-                },
-            },
-            "required": ["workout_id"],
-        },
-    ),
-    Tool(
-        name="tp_download_workout_file",
-        description=(
-            "Download a workout file by file_id."
-            " Get file_id from tp_get_workout device_files/attachment_files."
-        ),
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "workout_id": {"type": "string", "description": "Workout ID"},
-                "file_id": {"type": "string", "description": "File ID from tp_get_workout"},
-                "output_path": {"type": "string", "description": "Directory or full path to save file"},
-            },
-            "required": ["workout_id", "file_id"],
-        },
-    ),
-    Tool(
-        name="tp_delete_workout_file",
-        description="Delete a workout file by file_id. Get file_id from tp_get_workout device_files/attachment_files.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "workout_id": {"type": "string", "description": "Workout ID"},
-                "file_id": {"type": "string", "description": "File ID from tp_get_workout"},
-            },
-            "required": ["workout_id", "file_id"],
-        },
-    ),
-    Tool(
-        name="tp_validate_structure",
-        description=(
-            "Validate workout interval structure without creating a workout."
-            " Returns block count, duration, estimated IF/TSS."
-        ),
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "structure": {
-                    "type": "string",
-                    "description": (
-                        "Structure JSON string to validate - same format"
-                        " as the structure field in tp_create_workout."
-                    ),
-                },
-            },
-            "required": ["structure"],
-        },
-    ),
-    # --- Analysis & Peaks ---
-    Tool(
-        name="tp_get_workout_prs",
-        description="Get PRs set during a specific workout.",
-        inputSchema={
-            "type": "object",
-            "properties": {"workout_id": {"type": "string"}},
-            "required": ["workout_id"],
-        },
-    ),
-    Tool(
-        name="tp_get_peaks",
-        description="Get top performances by type. For comparing PRs over time.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "sport": {"type": "string", "enum": ["Bike", "Run"]},
-                "pr_type": {"type": "string", "description": "Bike: power1min/5min/20min. Run: speed5K/10K/Half"},
-                "days": {"type": "integer", "default": 3650},
-            },
-            "required": ["sport", "pr_type"],
-        },
-    ),
-    Tool(
-        name="tp_analyze_workout",
-        description="Get workout analysis: metrics, zones, laps. Saves full time-series to JSON file.",
-        inputSchema={
-            "type": "object",
-            "properties": {"workout_id": {"type": "string"}},
-            "required": ["workout_id"],
-        },
-    ),
-    # --- Fitness & Summary ---
-    Tool(
-        name="tp_get_fitness",
-        description="Get fitness/fatigue trend (CTL/ATL/TSB). Supports historical date ranges.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "days": {
-                    "type": "integer", "default": 90,
-                    "description": "Days from today. Ignored if dates provided.",
-                },
-                "start_date": {"type": "string", "description": "YYYY-MM-DD"},
-                "end_date": {"type": "string", "description": "YYYY-MM-DD"},
-            },
-            "required": [],
-        },
-    ),
-    Tool(
         name="tp_get_weekly_summary",
-        description="Combined view of workouts + fitness for a week. Totals TSS, duration, end-of-week CTL/ATL/TSB.",
+        description="Get an aggregated weekly view of TrainingPeaks workouts and fitness metrics (CTL, ATL, TSB) for a specific week.",
         inputSchema={
             "type": "object",
             "properties": {
                 "week_of": {
                     "type": "string",
-                    "description": "Date in the target week (YYYY-MM-DD). Defaults to current.",
+                    "description": "Optional date within the week (YYYY-MM-DD). Defaults to today's week.",
+                }
+            },
+            "required": [],
+        },
+    ),
+    Tool(
+        name="tp_get_fitness",
+        description="Get historical and current TrainingPeaks fitness, fatigue, and form metrics (CTL, ATL, TSB).",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "days": {
+                    "type": "integer",
+                    "description": "Days of history to fetch (default 90). Ignored if start_date/end_date are provided.",
+                    "default": 90,
+                },
+                "start_date": {
+                    "type": "string",
+                    "description": "Optional start date (YYYY-MM-DD) for historical queries",
+                },
+                "end_date": {
+                    "type": "string",
+                    "description": "Optional end date (YYYY-MM-DD) for historical queries",
                 },
             },
             "required": [],
         },
     ),
     Tool(
-        name="tp_get_atp",
-        description="Get Annual Training Plan - weekly TSS targets, training periods, races. Max 90 days.",
+        name="tp_create_workout",
+
+        description="Create a planned TrainingPeaks workout on a specific date (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS) with optional planned duration, distance, TSS, and description.",
         inputSchema={
             "type": "object",
             "properties": {
-                "start_date": {"type": "string", "description": "YYYY-MM-DD"},
-                "end_date": {"type": "string", "description": "YYYY-MM-DD"},
-            },
-            "required": ["start_date", "end_date"],
-        },
-    ),
-    # --- Athlete Settings ---
-    Tool(
-        name="tp_get_athlete_settings",
-        description="Get athlete settings: FTP, thresholds, zones, profile.",
-        inputSchema={"type": "object", "properties": {}, "required": []},
-    ),
-    Tool(
-        name="tp_update_ftp",
-        description="Update FTP and recalculate the default power zones.",
-        inputSchema={
-            "type": "object",
-            "properties": {"ftp": {"type": "integer", "description": "FTP in watts"}},
-            "required": ["ftp"],
-        },
-    ),
-    Tool(
-        name="tp_update_hr_zones",
-        description="Update heart rate zones.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "threshold_hr": {"type": "integer"},
-                "max_hr": {"type": "integer"},
-                "resting_hr": {"type": "integer"},
-                "workout_type": {"type": "string", "enum": ["general", "bike"], "default": "general"},
-            },
-            "required": [],
-        },
-    ),
-    Tool(
-        name="tp_update_speed_zones",
-        description="Update run/swim pace zones.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "run_threshold_pace": {"type": "string", "description": "e.g. '4:30/km'"},
-                "swim_threshold_pace": {"type": "string", "description": "e.g. '1:45/100m'"},
-            },
-            "required": [],
-        },
-    ),
-    Tool(
-        name="tp_update_nutrition",
-        description="Update daily planned calories.",
-        inputSchema={
-            "type": "object",
-            "properties": {"planned_calories": {"type": "integer"}},
-            "required": ["planned_calories"],
-        },
-    ),
-    Tool(
-        name="tp_get_pool_length_settings",
-        description="Get pool length settings.",
-        inputSchema={"type": "object", "properties": {}, "required": []},
-    ),
-    # --- Health Metrics ---
-    Tool(
-        name="tp_log_metrics",
-        description="Log health metrics (weight, HRV, sleep, steps, etc.) for a date.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "date": {"type": "string", "description": "YYYY-MM-DD"},
-                "weight_kg": {"type": "number"},
-                "pulse": {"type": "integer"},
-                "hrv": {"type": "number"},
-                "sleep_hours": {"type": "number"},
-                "spo2": {"type": "number"},
-                "steps": {"type": "integer"},
-                "rmr": {"type": "integer"},
-                "injury": {"type": "integer", "description": "1-10"},
-            },
-            "required": ["date"],
-        },
-    ),
-    Tool(
-        name="tp_get_metrics",
-        description="Get health metrics for a date range.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "start_date": {"type": "string", "description": "YYYY-MM-DD"},
-                "end_date": {"type": "string", "description": "YYYY-MM-DD"},
-            },
-            "required": ["start_date", "end_date"],
-        },
-    ),
-    Tool(
-        name="tp_get_nutrition",
-        description="Get nutrition data for a date range.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "start_date": {"type": "string", "description": "YYYY-MM-DD"},
-                "end_date": {"type": "string", "description": "YYYY-MM-DD"},
-            },
-            "required": ["start_date", "end_date"],
-        },
-    ),
-    # --- Equipment ---
-    Tool(
-        name="tp_get_equipment",
-        description="List equipment (bikes, shoes).",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "type": {"type": "string", "enum": ["bike", "shoe", "all"], "default": "all"},
-            },
-            "required": [],
-        },
-    ),
-    Tool(
-        name="tp_create_equipment",
-        description="Add new equipment (bike or shoe).",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "name": {"type": "string"},
-                "type": {"type": "string", "enum": ["bike", "shoe"]},
-                "brand": {"type": "string"},
-                "model": {"type": "string"},
-                "notes": {"type": "string"},
-                "date_of_purchase": {"type": "string", "description": "YYYY-MM-DD"},
-                "starting_distance_km": {"type": "number"},
-                "max_distance_km": {"type": "number"},
-                "is_default": {"type": "boolean", "default": False},
-                "wheels": {"type": "string", "description": "Bike only"},
-                "crank_length_mm": {"type": "number", "description": "Bike only"},
-            },
-            "required": ["name", "type"],
-        },
-    ),
-    Tool(
-        name="tp_update_equipment",
-        description="Update equipment details.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "equipment_id": {"type": "string"},
-                "name": {"type": "string"},
-                "brand": {"type": "string"},
-                "model": {"type": "string"},
-                "notes": {"type": "string"},
-                "retired": {"type": "boolean"},
-                "is_default": {"type": "boolean"},
-                "max_distance_km": {"type": "number"},
-                "wheels": {"type": "string"},
-                "crank_length_mm": {"type": "number"},
-            },
-            "required": ["equipment_id"],
-        },
-    ),
-    Tool(
-        name="tp_delete_equipment",
-        description="Delete equipment.",
-        inputSchema={
-            "type": "object",
-            "properties": {"equipment_id": {"type": "string"}},
-            "required": ["equipment_id"],
-        },
-    ),
-    # --- Events & Calendar ---
-    Tool(
-        name="tp_get_focus_event",
-        description="Get the A-priority focus event with goals and results.",
-        inputSchema={"type": "object", "properties": {}, "required": []},
-    ),
-    Tool(
-        name="tp_get_next_event",
-        description="Get the nearest future planned event.",
-        inputSchema={"type": "object", "properties": {}, "required": []},
-    ),
-    Tool(
-        name="tp_get_events",
-        description="List events in a date range.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "start_date": {"type": "string", "description": "YYYY-MM-DD"},
-                "end_date": {"type": "string", "description": "YYYY-MM-DD"},
-            },
-            "required": ["start_date", "end_date"],
-        },
-    ),
-    Tool(
-        name="tp_create_event",
-        description="Create a race/event with priority (A/B/C) and CTL target.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "name": {"type": "string"},
-                "date": {"type": "string", "description": "YYYY-MM-DD"},
-                "event_type": {"type": "string", "enum": EVENT_TYPES},
-                "priority": {"type": "string", "enum": ["A", "B", "C"]},
-                "distance_km": {"type": "number"},
-                "ctl_target": {"type": "number"},
-                "description": {"type": "string"},
-            },
-            "required": ["name", "date"],
-        },
-    ),
-    Tool(
-        name="tp_update_event",
-        description="Update an event.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "event_id": {"type": "string"},
-                "name": {"type": "string"},
-                "date": {"type": "string"},
-                "event_type": {"type": "string", "enum": EVENT_TYPES},
-                "priority": {"type": "string", "enum": ["A", "B", "C"]},
-                "distance_km": {"type": "number"},
-                "ctl_target": {"type": "number"},
-                "description": {"type": "string"},
-            },
-            "required": ["event_id"],
-        },
-    ),
-    Tool(
-        name="tp_delete_event",
-        description="Delete an event.",
-        inputSchema={
-            "type": "object",
-            "properties": {"event_id": {"type": "string"}},
-            "required": ["event_id"],
-        },
-    ),
-    Tool(
-        name="tp_create_note",
-        description="Create a calendar note.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "date": {"type": "string", "description": "YYYY-MM-DD"},
-                "title": {"type": "string"},
-                "description": {"type": "string"},
-            },
-            "required": ["date", "title"],
-        },
-    ),
-    Tool(
-        name="tp_delete_note",
-        description="Delete a calendar note.",
-        inputSchema={
-            "type": "object",
-            "properties": {"note_id": {"type": "string"}},
-            "required": ["note_id"],
-        },
-    ),
-    Tool(
-        name="tp_get_note",
-        description="Get a calendar note by ID.",
-        inputSchema={
-            "type": "object",
-            "properties": {"note_id": {"type": "string", "description": "Note ID"}},
-            "required": ["note_id"],
-        },
-    ),
-    Tool(
-        name="tp_update_note",
-        description="Update a calendar note. Provide at least one of: title, description, date, is_hidden.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "note_id": {"type": "string", "description": "Note ID"},
-                "title": {"type": "string"},
-                "description": {"type": "string"},
-                "date": {"type": "string", "description": "YYYY-MM-DD"},
-                "is_hidden": {"type": "boolean"},
-            },
-            "required": ["note_id"],
-        },
-    ),
-    Tool(
-        name="tp_get_note_comments",
-        description="Get all comments on a calendar note.",
-        inputSchema={
-            "type": "object",
-            "properties": {"note_id": {"type": "string", "description": "Note ID"}},
-            "required": ["note_id"],
-        },
-    ),
-    Tool(
-        name="tp_add_note_comment",
-        description="Add a comment to a calendar note.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "note_id": {"type": "string", "description": "Note ID"},
-                "comment": {"type": "string", "description": "Comment text"},
-            },
-            "required": ["note_id", "comment"],
-        },
-    ),
-    Tool(
-        name="tp_list_notes",
-        description="List calendar notes for a date range.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "start_date": {"type": "string", "description": "Start date (YYYY-MM-DD)"},
-                "end_date": {"type": "string", "description": "End date (YYYY-MM-DD)"},
-            },
-            "required": ["start_date", "end_date"],
-        },
-    ),
-    Tool(
-        name="tp_get_availability",
-        description="Get availability entries for a date range.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "start_date": {"type": "string", "description": "YYYY-MM-DD"},
-                "end_date": {"type": "string", "description": "YYYY-MM-DD"},
-            },
-            "required": ["start_date", "end_date"],
-        },
-    ),
-    Tool(
-        name="tp_create_availability",
-        description="Mark dates as unavailable or limited.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "start_date": {"type": "string", "description": "YYYY-MM-DD"},
-                "end_date": {"type": "string", "description": "YYYY-MM-DD"},
-                "limited": {"type": "boolean", "default": False},
-                "sport_types": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Available sport types if limited",
+                "date_str": {
+                    "type": "string",
+                    "description": "Workout planned date (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS for planned start time)",
+                },
+                "sport": {
+                    "type": "string",
+                    "enum": [
+                        "Swim",
+                        "Bike",
+                        "Run",
+                        "Brick",
+                        "Crosstrain",
+                        "Race",
+                        "DayOff",
+                        "MtnBike",
+                        "Strength",
+                        "Custom",
+                        "XCSki",
+                        "Rowing",
+                        "Walk",
+                        "Other",
+                    ],
+                    "description": "Sport type",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Workout title",
+                },
+                "duration_minutes": {
+                    "type": "number",
+                    "description": "Optional planned duration in minutes",
+                },
+                "distance_km": {
+                    "type": "number",
+                    "description": "Optional planned distance in kilometers",
+                },
+                "tss_planned": {
+                    "type": "number",
+                    "description": "Optional planned Training Stress Score (TSS)",
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Optional planned workout description",
+                },
+                "structure": {
+                    "type": "object",
+                    "description": "Optional interval structure as a JSON object.",
                 },
             },
-            "required": ["start_date", "end_date"],
+            "required": ["date_str", "sport", "title"],
+
         },
     ),
     Tool(
-        name="tp_delete_availability",
-        description="Remove an availability entry.",
-        inputSchema={
-            "type": "object",
-            "properties": {"availability_id": {"type": "string"}},
-            "required": ["availability_id"],
-        },
-    ),
-    # --- Workout Types ---
-    Tool(
-        name="tp_get_workout_types",
-        description="List all sport types and subtypes with IDs. Use to find subtype_id for create/update.",
-        inputSchema={"type": "object", "properties": {}, "required": []},
-    ),
-    # --- Workout Library ---
-    Tool(
-        name="tp_get_libraries",
-        description="List workout library folders.",
-        inputSchema={"type": "object", "properties": {}, "required": []},
-    ),
-    Tool(
-        name="tp_get_library_items",
-        description="List templates in a workout library.",
-        inputSchema={
-            "type": "object",
-            "properties": {"library_id": {"type": "string"}},
-            "required": ["library_id"],
-        },
-    ),
-    Tool(
-        name="tp_get_library_item",
-        description="Get full template details including structure.",
+        name="tp_delete_workout",
+        description="Delete a planned workout from TrainingPeaks calendar by its workout ID.",
         inputSchema={
             "type": "object",
             "properties": {
-                "library_id": {"type": "string"},
-                "item_id": {"type": "string"},
+                "workout_id": {
+                    "type": "string",
+                    "description": "The numeric ID of the workout to delete.",
+                }
             },
-            "required": ["library_id", "item_id"],
+            "required": ["workout_id"],
         },
     ),
     Tool(
-        name="tp_create_library",
-        description="Create a workout library folder.",
-        inputSchema={
-            "type": "object",
-            "properties": {"name": {"type": "string"}},
-            "required": ["name"],
-        },
-    ),
-    Tool(
-        name="tp_delete_library",
-        description="Delete a library folder and all templates.",
-        inputSchema={
-            "type": "object",
-            "properties": {"library_id": {"type": "string"}},
-            "required": ["library_id"],
-        },
-    ),
-    Tool(
-        name="tp_create_library_item",
-        description="Save a workout template to a library.",
+        name="tp_get_workout_comments",
+        description="Get comments associated with a specific workout by its workout ID.",
         inputSchema={
             "type": "object",
             "properties": {
-                "library_id": {"type": "string"},
-                "name": {"type": "string"},
-                "sport_family_id": {"type": "integer"},
-                "sport_type_id": {"type": "integer"},
-                "duration_hours": {"type": "number"},
-                "tss": {"type": "number"},
-                "description": {"type": "string"},
-                "structure": {"type": "object", "description": "Interval structure (nested object)"},
+                "workout_id": {
+                    "type": "string",
+                    "description": "The numeric ID of the workout.",
+                }
             },
-            "required": ["library_id", "name", "sport_family_id", "sport_type_id"],
+            "required": ["workout_id"],
         },
     ),
     Tool(
-        name="tp_update_library_item",
-        description="Edit a workout template.",
+        name="tp_add_workout_comment",
+        description="Add a new text comment to a specific workout by its workout ID.",
         inputSchema={
             "type": "object",
             "properties": {
-                "library_id": {"type": "string"},
-                "item_id": {"type": "string"},
-                "name": {"type": "string"},
-                "duration_hours": {"type": "number"},
-                "tss": {"type": "number"},
-                "description": {"type": "string"},
-                "structure": {"type": "object"},
+                "workout_id": {
+                    "type": "string",
+                    "description": "The numeric ID of the workout.",
+                },
+                "comment": {
+                    "type": "string",
+                    "description": "The comment text to add.",
+                }
             },
-            "required": ["library_id", "item_id"],
-        },
-    ),
-    Tool(
-        name="tp_schedule_library_workout",
-        description="Schedule a library template to a calendar date.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "library_id": {"type": "string"},
-                "item_id": {"type": "string"},
-                "date": {"type": "string", "description": "YYYY-MM-DD"},
-            },
-            "required": ["library_id", "item_id", "date"],
-        },
-    ),
-    Tool(
-        name="tp_list_athletes",
-        description="List athletes available to this account (coach accounts).",
-        inputSchema={
-            "type": "object",
-            "properties": {},
+            "required": ["workout_id", "comment"],
         },
     ),
 ]
 
-# ---------------------------------------------------------------------------
-# Coach account support: inject 'athlete' parameter into all applicable tools
-# ---------------------------------------------------------------------------
-_ATHLETE_EXEMPT_TOOLS = {
-    "tp_auth_status", "tp_refresh_auth", "tp_validate_structure",
-    "tp_list_athletes", "tp_get_workout_types",
-}
 
-_ATHLETE_PARAM = {
-    "type": "string",
-    "description": "Target athlete name or ID (coach accounts only). Omit to use your own profile.",
-}
-
-for _tool in TOOLS:
-    if _tool.name not in _ATHLETE_EXEMPT_TOOLS:
-        _tool.inputSchema["properties"]["athlete"] = _ATHLETE_PARAM
-
+# Client singleton
+tp_client = TPClient()
 
 @server.list_tools()
 async def list_tools() -> list[Tool]:
     """List available tools."""
     return TOOLS
 
-
-# ---------------------------------------------------------------------------
-# Tool dispatch
-# ---------------------------------------------------------------------------
-
-# Map tool names to handler functions for cleaner dispatch
-_TOOL_HANDLERS: dict[str, Any] = {}
-
-
-def _handler(name: str):
-    """Decorator to register a tool handler."""
-    def decorator(fn):
-        _TOOL_HANDLERS[name] = fn
-        return fn
-    return decorator
-
-
-# --- Auth & Profile ---
-@_handler("tp_auth_status")
-async def _h_auth_status(args): return await tp_auth_status()
-
-@_handler("tp_get_profile")
-async def _h_get_profile(args): return await tp_get_profile()
-
-@_handler("tp_list_athletes")
-async def _h_list_athletes(args): return await tp_list_athletes()
-
-@_handler("tp_refresh_auth")
-async def _h_refresh_auth(args): return await tp_refresh_auth(browser=args.get("browser", "auto"))
-
-# --- Workouts ---
-@_handler("tp_get_workouts")
-async def _h_get_workouts(args):
-    return await tp_get_workouts(
-        start_date=args["start_date"], end_date=args["end_date"],
-        workout_filter=args.get("type", "all"),
-    )
-
-@_handler("tp_get_workout")
-async def _h_get_workout(args): return await tp_get_workout(workout_id=args["workout_id"])
-
-@_handler("tp_create_workout")
-async def _h_create_workout(args):
-    return await tp_create_workout(
-        date_str=args["date"], sport=args["sport"], title=args["title"],
-        duration_minutes=args.get("duration_minutes"),
-        description=args.get("description"), distance_km=args.get("distance_km"),
-        tss_planned=args.get("tss_planned"), structure=args.get("structure"),
-        structured_workout=args.get("structured_workout"),
-        subtype_id=args.get("subtype_id"), tags=args.get("tags"),
-        feeling=args.get("feeling"), rpe=args.get("rpe"),
-    )
-
-@_handler("tp_update_workout")
-async def _h_update_workout(args):
-    return await tp_update_workout(
-        workout_id=args["workout_id"], sport=args.get("sport"),
-        subtype_id=args.get("subtype_id"), title=args.get("title"),
-        description=args.get("description"), date=args.get("date"),
-        duration_minutes=args.get("duration_minutes"),
-        distance_km=args.get("distance_km"), tss_planned=args.get("tss_planned"),
-        tags=args.get("tags"), athlete_comment=args.get("athlete_comment"),
-        coach_comment=args.get("coach_comment"), feeling=args.get("feeling"),
-        rpe=args.get("rpe"), structure=args.get("structure"),
-        structured_workout=args.get("structured_workout"),
-    )
-
-@_handler("tp_delete_workout")
-async def _h_delete_workout(args): return await tp_delete_workout(workout_id=args["workout_id"])
-
-@_handler("tp_copy_workout")
-async def _h_copy_workout(args):
-    return await tp_copy_workout(
-        workout_id=args["workout_id"], target_date=args["target_date"],
-        title=args.get("title"),
-    )
-
-@_handler("tp_reorder_workouts")
-async def _h_reorder(args): return await tp_reorder_workouts(workout_ids=args["workout_ids"])
-
-@_handler("tp_unpair_workout")
-async def _h_unpair(args): return await tp_unpair_workout(workout_id=args["workout_id"])
-
-@_handler("tp_pair_workout")
-async def _h_pair(args):
-    return await tp_pair_workout(
-        completed_workout_id=args["completed_workout_id"],
-        planned_workout_id=args["planned_workout_id"],
-    )
-
-@_handler("tp_get_workout_comments")
-async def _h_get_comments(args): return await tp_get_workout_comments(workout_id=args["workout_id"])
-
-@_handler("tp_add_workout_comment")
-async def _h_add_comment(args):
-    return await tp_add_workout_comment(workout_id=args["workout_id"], comment=args["comment"])
-
-@_handler("tp_get_workout_note")
-async def _h_get_workout_note(args):
-    return await tp_get_workout_note(workout_id=args["workout_id"])
-
-@_handler("tp_set_workout_note")
-async def _h_set_workout_note(args):
-    return await tp_set_workout_note(workout_id=args["workout_id"], note=args["note"])
-
-@_handler("tp_upload_workout_file")
-async def _h_upload_workout_file(args):
-    return await tp_upload_workout_file(
-        workout_id=args["workout_id"],
-        file_path=args.get("file_path"),
-        file_data_base64=args.get("file_data_base64"),
-        workout_day=args.get("workout_day"),
-    )
-
-@_handler("tp_download_workout_file")
-async def _h_download_workout_file(args):
-    return await tp_download_workout_file(
-        workout_id=args["workout_id"],
-        file_id=args["file_id"],
-        output_path=args.get("output_path"),
-    )
-
-@_handler("tp_delete_workout_file")
-async def _h_delete_workout_file(args):
-    return await tp_delete_workout_file(
-        workout_id=args["workout_id"],
-        file_id=args["file_id"],
-    )
-
-@_handler("tp_validate_structure")
-async def _h_validate_structure(args): return await tp_validate_structure(structure=args["structure"])
-
-# --- Analysis & Peaks ---
-@_handler("tp_get_workout_prs")
-async def _h_get_prs(args): return await tp_get_workout_prs(workout_id=args["workout_id"])
-
-@_handler("tp_get_peaks")
-async def _h_get_peaks(args):
-    return await tp_get_peaks(sport=args["sport"], pr_type=args["pr_type"], days=args.get("days", 3650))
-
-@_handler("tp_analyze_workout")
-async def _h_analyze(args): return await tp_analyze_workout(workout_id=args["workout_id"])
-
-# --- Fitness & Summary ---
-@_handler("tp_get_fitness")
-async def _h_get_fitness(args):
-    return await tp_get_fitness(
-        days=args.get("days", 90), start_date=args.get("start_date"),
-        end_date=args.get("end_date"),
-    )
-
-@_handler("tp_get_weekly_summary")
-async def _h_weekly_summary(args): return await tp_get_weekly_summary(week_of=args.get("week_of"))
-
-@_handler("tp_get_atp")
-async def _h_get_atp(args): return await tp_get_atp(start_date=args["start_date"], end_date=args["end_date"])
-
-# --- Athlete Settings ---
-@_handler("tp_get_athlete_settings")
-async def _h_get_settings(args): return await tp_get_athlete_settings()
-
-@_handler("tp_update_ftp")
-async def _h_update_ftp(args): return await tp_update_ftp(ftp=args["ftp"])
-
-@_handler("tp_update_hr_zones")
-async def _h_update_hr(args):
-    return await tp_update_hr_zones(
-        threshold_hr=args.get("threshold_hr"), max_hr=args.get("max_hr"),
-        resting_hr=args.get("resting_hr"), workout_type=args.get("workout_type", "general"),
-    )
-
-@_handler("tp_update_speed_zones")
-async def _h_update_speed(args):
-    return await tp_update_speed_zones(
-        run_threshold_pace=args.get("run_threshold_pace"),
-        swim_threshold_pace=args.get("swim_threshold_pace"),
-    )
-
-@_handler("tp_update_nutrition")
-async def _h_update_nutrition(args): return await tp_update_nutrition(planned_calories=args["planned_calories"])
-
-@_handler("tp_get_pool_length_settings")
-async def _h_pool(args): return await tp_get_pool_length_settings()
-
-# --- Health Metrics ---
-@_handler("tp_log_metrics")
-async def _h_log_metrics(args):
-    return await tp_log_metrics(
-        date=args["date"], weight_kg=args.get("weight_kg"), pulse=args.get("pulse"),
-        hrv=args.get("hrv"), sleep_hours=args.get("sleep_hours"), spo2=args.get("spo2"),
-        steps=args.get("steps"), rmr=args.get("rmr"), injury=args.get("injury"),
-    )
-
-@_handler("tp_get_metrics")
-async def _h_get_metrics(args):
-    return await tp_get_metrics(start_date=args["start_date"], end_date=args["end_date"])
-
-@_handler("tp_get_nutrition")
-async def _h_get_nutrition(args):
-    return await tp_get_nutrition(start_date=args["start_date"], end_date=args["end_date"])
-
-# --- Equipment ---
-@_handler("tp_get_equipment")
-async def _h_get_equipment(args): return await tp_get_equipment(type=args.get("type", "all"))
-
-@_handler("tp_create_equipment")
-async def _h_create_equipment(args):
-    return await tp_create_equipment(
-        name=args["name"], type=args["type"], brand=args.get("brand"),
-        model=args.get("model"), notes=args.get("notes"),
-        date_of_purchase=args.get("date_of_purchase"),
-        starting_distance_km=args.get("starting_distance_km"),
-        max_distance_km=args.get("max_distance_km"),
-        is_default=args.get("is_default", False),
-        wheels=args.get("wheels"), crank_length_mm=args.get("crank_length_mm"),
-    )
-
-@_handler("tp_update_equipment")
-async def _h_update_equipment(args):
-    return await tp_update_equipment(
-        equipment_id=args["equipment_id"], name=args.get("name"),
-        brand=args.get("brand"), model=args.get("model"), notes=args.get("notes"),
-        retired=args.get("retired"), is_default=args.get("is_default"),
-        max_distance_km=args.get("max_distance_km"),
-        wheels=args.get("wheels"), crank_length_mm=args.get("crank_length_mm"),
-    )
-
-@_handler("tp_delete_equipment")
-async def _h_delete_equipment(args): return await tp_delete_equipment(equipment_id=args["equipment_id"])
-
-# --- Events & Calendar ---
-@_handler("tp_get_focus_event")
-async def _h_focus_event(args): return await tp_get_focus_event()
-
-@_handler("tp_get_next_event")
-async def _h_next_event(args): return await tp_get_next_event()
-
-@_handler("tp_get_events")
-async def _h_get_events(args):
-    return await tp_get_events(start_date=args["start_date"], end_date=args["end_date"])
-
-@_handler("tp_create_event")
-async def _h_create_event(args):
-    return await tp_create_event(
-        name=args["name"], date=args["date"], event_type=args.get("event_type"),
-        priority=args.get("priority"), distance_km=args.get("distance_km"),
-        ctl_target=args.get("ctl_target"), description=args.get("description"),
-    )
-
-@_handler("tp_update_event")
-async def _h_update_event(args):
-    return await tp_update_event(
-        event_id=args["event_id"], name=args.get("name"), date=args.get("date"),
-        event_type=args.get("event_type"), priority=args.get("priority"),
-        distance_km=args.get("distance_km"), ctl_target=args.get("ctl_target"),
-        description=args.get("description"),
-    )
-
-@_handler("tp_delete_event")
-async def _h_delete_event(args): return await tp_delete_event(event_id=args["event_id"])
-
-@_handler("tp_create_note")
-async def _h_create_note(args):
-    return await tp_create_note(
-        date=args["date"], title=args["title"], description=args.get("description"),
-    )
-
-@_handler("tp_delete_note")
-async def _h_delete_note(args): return await tp_delete_note(note_id=args["note_id"])
-
-@_handler("tp_get_note")
-async def _h_get_note(args): return await tp_get_note(note_id=args["note_id"])
-
-@_handler("tp_update_note")
-async def _h_update_note(args):
-    return await tp_update_note(
-        note_id=args["note_id"],
-        title=args.get("title"),
-        description=args.get("description"),
-        date=args.get("date"),
-        is_hidden=args.get("is_hidden"),
-    )
-
-@_handler("tp_get_note_comments")
-async def _h_get_note_comments(args): return await tp_get_note_comments(note_id=args["note_id"])
-
-@_handler("tp_add_note_comment")
-async def _h_add_note_comment(args):
-    return await tp_add_note_comment(note_id=args["note_id"], comment=args["comment"])
-
-@_handler("tp_list_notes")
-async def _h_list_notes(args):
-    return await tp_list_notes(start_date=args["start_date"], end_date=args["end_date"])
-
-@_handler("tp_get_availability")
-async def _h_get_avail(args):
-    return await tp_get_availability(start_date=args["start_date"], end_date=args["end_date"])
-
-@_handler("tp_create_availability")
-async def _h_create_avail(args):
-    return await tp_create_availability(
-        start_date=args["start_date"], end_date=args["end_date"],
-        limited=args.get("limited", False), sport_types=args.get("sport_types"),
-    )
-
-@_handler("tp_delete_availability")
-async def _h_delete_avail(args): return await tp_delete_availability(availability_id=args["availability_id"])
-
-# --- Workout Types ---
-@_handler("tp_get_workout_types")
-async def _h_workout_types(args): return await tp_get_workout_types()
-
-# --- Workout Library ---
-@_handler("tp_get_libraries")
-async def _h_get_libs(args): return await tp_get_libraries()
-
-@_handler("tp_get_library_items")
-async def _h_get_lib_items(args): return await tp_get_library_items(library_id=args["library_id"])
-
-@_handler("tp_get_library_item")
-async def _h_get_lib_item(args):
-    return await tp_get_library_item(library_id=args["library_id"], item_id=args["item_id"])
-
-@_handler("tp_create_library")
-async def _h_create_lib(args): return await tp_create_library(name=args["name"])
-
-@_handler("tp_delete_library")
-async def _h_delete_lib(args): return await tp_delete_library(library_id=args["library_id"])
-
-@_handler("tp_create_library_item")
-async def _h_create_lib_item(args):
-    return await tp_create_library_item(
-        library_id=args["library_id"], name=args["name"],
-        sport_family_id=args["sport_family_id"], sport_type_id=args["sport_type_id"],
-        duration_hours=args.get("duration_hours"), tss=args.get("tss"),
-        description=args.get("description"), structure=args.get("structure"),
-    )
-
-@_handler("tp_update_library_item")
-async def _h_update_lib_item(args):
-    return await tp_update_library_item(
-        library_id=args["library_id"], item_id=args["item_id"],
-        name=args.get("name"), duration_hours=args.get("duration_hours"),
-        tss=args.get("tss"), description=args.get("description"),
-        structure=args.get("structure"),
-    )
-
-@_handler("tp_schedule_library_workout")
-async def _h_schedule_lib(args):
-    return await tp_schedule_library_workout(
-        library_id=args["library_id"], item_id=args["item_id"], date=args["date"],
-    )
-
-
 @server.call_tool()
 async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
     """Handle tool calls."""
-    logger.info("Tool call: %s", name)
+    logger.info("Tool call: %s with args: %s", name, arguments)
 
-    # Extract athlete targeting for coach accounts and set context var
-    athlete_target = arguments.pop("athlete", None)
-    token = athlete_override.set(athlete_target)
     try:
-        handler = _TOOL_HANDLERS.get(name)
-        if handler:
-            result = await handler(arguments)
+        if name == "tp_get_profile":
+            result = await tp_client.get_profile()
+        elif name == "tp_get_workouts":
+            result = await tp_client.get_workouts(
+                start_date=arguments["start_date"],
+                end_date=arguments["end_date"],
+                workout_filter=arguments.get("type", arguments.get("workout_filter", "all")),
+            )
+
+        elif name == "tp_get_weekly_summary":
+            result = await tp_client.get_weekly_summary(
+                week_of=arguments.get("week_of"),
+            )
+        elif name == "tp_get_fitness":
+            result = await tp_client.get_fitness(
+                days=arguments.get("days", 90),
+                start_date=arguments.get("start_date"),
+                end_date=arguments.get("end_date"),
+            )
+        elif name == "tp_create_workout":
+            result = await tp_client.create_workout(
+                date_str=arguments["date_str"],
+                sport=arguments["sport"],
+                title=arguments["title"],
+                duration_minutes=arguments.get("duration_minutes"),
+                distance_km=arguments.get("distance_km"),
+                tss_planned=arguments.get("tss_planned"),
+                description=arguments.get("description"),
+                structure=arguments.get("structure"),
+            )
+        elif name == "tp_delete_workout":
+            result = await tp_client.delete_workout(
+                workout_id=arguments["workout_id"],
+            )
+        elif name == "tp_get_workout_comments":
+            result = await tp_client.get_workout_comments(
+                workout_id=arguments["workout_id"],
+            )
+        elif name == "tp_add_workout_comment":
+            result = await tp_client.add_workout_comment(
+                workout_id=arguments["workout_id"],
+                comment=arguments["comment"],
+            )
+
+
         else:
             result = {
                 "isError": True,
@@ -1376,41 +1380,25 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
                 "message": f"Unknown tool: {name}",
             }
 
-        return [TextContent(type="text", text=json.dumps(result, indent=2))]
+        return [TextContent(type="text", text=import_json_dumps(result))]
 
-    except Exception:
-        logger.exception("Error in tool %s", name)
+    except Exception as e:
+        logger.exception("Error executing tool %s", name)
         error_result = {
             "isError": True,
             "error_code": "API_ERROR",
-            "message": "An internal error occurred. Check server logs.",
+            "message": str(e),
         }
-        return [TextContent(type="text", text=json.dumps(error_result, indent=2))]
-    finally:
-        athlete_override.reset(token)
+        return [TextContent(type="text", text=import_json_dumps(error_result))]
 
-
-async def _validate_auth_on_startup() -> bool:
-    """Validate authentication on server startup."""
-    cred = get_credential()
-    if not cred.success or not cred.cookie:
-        logger.warning("No credential stored. Run 'tp-mcp auth' to authenticate.")
-        return False
-
-    result = await validate_auth(cred.cookie)
-    if result.is_valid:
-        logger.info("Authentication valid (athlete_id: %s)", result.athlete_id)
-        return True
-    else:
-        logger.warning("Authentication invalid: %s", result.message)
-        return False
-
+def import_json_dumps(data: Any) -> str:
+    import json
+    return json.dumps(data, indent=2)
 
 async def run_server_async() -> None:
     """Run the MCP server (async)."""
-    logger.info("Starting TrainingPeaks MCP Server")
-    await _validate_auth_on_startup()
-
+    logger.info("Starting TrainingPeaks MCP Server (from scratch)")
+    
     async with stdio_server() as (read_stream, write_stream):
         await server.run(
             read_stream,
@@ -1418,15 +1406,14 @@ async def run_server_async() -> None:
             server.create_initialization_options(),
         )
 
-
 def run_server() -> int:
     """Run the MCP server (entry point)."""
     try:
         asyncio.run(run_server_async())
         return 0
     except KeyboardInterrupt:
-        logger.info("Server stopped")
+        logger.info("Server stopped by user")
         return 0
     except Exception:
-        logger.exception("Server error")
+        logger.exception("Server error occurred")
         return 1
