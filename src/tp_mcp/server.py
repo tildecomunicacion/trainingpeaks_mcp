@@ -1004,6 +1004,13 @@ class TPClient:
             else:
                 structure_data = structure
 
+            # Auto-detect intensity metric based on sport if not explicitly provided
+            if isinstance(structure_data, dict) and "primaryIntensityMetric" not in structure_data:
+                if sport == "Run":
+                    structure_data["primaryIntensityMetric"] = "percentOfThresholdPace"
+                elif sport in ("Bike", "MtnBike"):
+                    structure_data["primaryIntensityMetric"] = "percentOfFtp"
+
             try:
                 normalized_structure = normalize_structure(structure_data)
                 struct_res = build_wire_structure(normalized_structure)
@@ -1256,9 +1263,17 @@ TOOLS = [
                     "type": "string",
                     "description": "Optional planned workout description",
                 },
-                "structure": {
+                 "structure": {
                     "type": "object",
-                    "description": "Optional interval structure as a JSON object.",
+                    "description": (
+                        "Optional interval structure as a JSON object. "
+                        "Structure format: {'primaryIntensityMetric': 'percentOfThresholdPace'|'percentOfFtp', "
+                        "'steps': [{'name': 'Warm Up', 'duration_seconds': 600, 'intensity_min': 50, 'intensity_max': 60, 'intensityClass': 'warmUp'}, "
+                        "{'type': 'repetition', 'reps': 4, 'steps': ["
+                        "{'name': 'Active Block', 'duration_seconds': 300, 'intensity_min': 88, 'intensity_max': 93, 'intensityClass': 'active'}, "
+                        "{'name': 'Recovery', 'duration_seconds': 120, 'intensity_min': 50, 'intensity_max': 60, 'intensityClass': 'rest'}"
+                        "]}]}. For Run (running) workouts, default is 'percentOfThresholdPace' (Pace). For Bike/MtnBike (cycling) workouts, default is 'percentOfFtp' (Power/Watts)."
+                    ),
                 },
             },
             "required": ["date_str", "sport", "title"],
