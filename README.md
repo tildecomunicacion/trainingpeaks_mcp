@@ -1,7 +1,7 @@
 # TrainingPeaks MCP Server
 
-<a href="https://glama.ai/mcp/servers/@JamsusMaximus/TrainingPeaks-MCP">
-  <img width="380" height="200" src="https://glama.ai/mcp/servers/@JamsusMaximus/TrainingPeaks-MCP/badge" alt="TrainingPeaks MCP server" />
+<a href="https://glama.ai/mcp/servers/@tildecomunicacion/TrainingPeaks-MCP">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/@tildecomunicacion/TrainingPeaks-MCP/badge" alt="TrainingPeaks MCP server" />
 </a>
 
 Connect TrainingPeaks to Claude and other AI assistants via the Model Context Protocol (MCP). Query workouts, build structured intervals, track fitness trends, and write comments/feedback on your calendar through natural conversation.
@@ -84,7 +84,7 @@ To set up the project locally and run the tests:
 
 ```bash
 # Clone the repository
-git clone https://github.com/JamsusMaximus/trainingpeaks-mcp.git
+git clone https://github.com/tildecomunicacion/trainingpeaks_mcp.git
 cd trainingpeaks-mcp
 
 # Create a virtual environment and install dependencies
