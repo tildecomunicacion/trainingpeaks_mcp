@@ -1,4 +1,4 @@
-from tp_mcp.server import _parse_duration, _parse_intensity, normalize_structure, build_wire_structure
+from tp_mcp.server import _parse_duration, _parse_intensity, normalize_structure, build_wire_structure, convert_paces_to_percentages
 
 def test_parse_duration():
     assert _parse_duration({"duration_seconds": 60}) == 60
@@ -35,3 +35,40 @@ def test_normalize_structure():
     assert norm["steps"][0]["name"] == "Warmup"
     assert norm["steps"][0]["duration_seconds"] == 600
     assert norm["steps"][0]["intensity_min"] == 50.0
+
+def test_convert_paces_to_percentages():
+    # Test metric conversion: threshold = 3.9215686 m/s (approx 4:15/km = 255 s/km)
+    # Target pace 300 s/km (5:00/km) -> percentage = (255 / 300) * 100 = 85.0%
+    data = {
+        "primaryIntensityMetric": "percentOfThresholdPace",
+        "steps": [
+            {
+                "type": "step",
+                "name": "Intervalo @5:00/km",
+                "targets": [
+                    {
+                        "minValue": 295,
+                        "maxValue": 305,
+                        "type": "pace",
+                        "unit": "secondsPerKm"
+                    }
+                ]
+            }
+        ]
+    }
+    converted = convert_paces_to_percentages(data, threshold_speed=3.9215686, units=2)
+    tgt = converted["steps"][0]["targets"][0]
+    # 255 / 295 * 100 = 86.44 -> 86.4
+    # 255 / 305 * 100 = 83.6 -> 83.6
+    assert tgt["minValue"] == 83.6
+    assert tgt["maxValue"] == 86.4
+    assert tgt["unit"] == "percentOfThresholdPace"
+    assert tgt["type"] == "percentOfThresholdPace"
+
+    # Test inline pace target conversion (e.g. key is "target_pace")
+    step_data = {
+        "target_pace": 300
+    }
+    converted_step = convert_paces_to_percentages(step_data, threshold_speed=3.9215686, units=2)
+    assert converted_step["target_pace"] == 85.0
+

@@ -256,6 +256,77 @@ def _normalize_step(step: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+def convert_paces_to_percentages(data: Any, threshold_speed: float, units: int) -> Any:
+    """Recursively search for running pace targets in seconds per km or mile and convert them to percentages of threshold speed."""
+    if isinstance(data, list):
+        return [convert_paces_to_percentages(x, threshold_speed, units) for x in data]
+    elif isinstance(data, dict):
+        is_target = "minValue" in data or "maxValue" in data
+        if is_target:
+            is_pace = False
+            unit = data.get("unit")
+            target_type = data.get("type")
+            if target_type == "pace" or unit in ("secondsPerKm", "secondsPerMile"):
+                is_pace = True
+            else:
+                val = data.get("maxValue") or data.get("minValue") or 0.0
+                if 120.0 <= val <= 1200.0:
+                    is_pace = True
+            
+            if is_pace:
+                is_mile = False
+                if unit == "secondsPerMile":
+                    is_mile = True
+                elif unit == "secondsPerKm":
+                    is_mile = False
+                else:
+                    is_mile = (units == 1)
+                
+                dist_meters = 1609.344 if is_mile else 1000.0
+                threshold_pace = dist_meters / threshold_speed
+                
+                new_data = data.copy()
+                val_min = float(data.get("minValue", 0.0))
+                val_max = float(data.get("maxValue", 0.0))
+                
+                pct_min = (threshold_pace / val_min) * 100.0 if val_min > 0 else None
+                pct_max = (threshold_pace / val_max) * 100.0 if val_max > 0 else None
+                
+                if pct_min is not None and pct_max is not None:
+                    new_data["minValue"] = round(min(pct_min, pct_max), 1)
+                    new_data["maxValue"] = round(max(pct_min, pct_max), 1)
+                elif pct_min is not None:
+                    new_data["minValue"] = round(pct_min, 1)
+                elif pct_max is not None:
+                    new_data["maxValue"] = round(pct_max, 1)
+                
+                if "unit" in new_data:
+                    new_data["unit"] = "percentOfThresholdPace"
+                if "type" in new_data:
+                    new_data["type"] = "percentOfThresholdPace"
+                return new_data
+
+        new_dict = {}
+        for k, v in data.items():
+            if k in ("target_pace", "target", "intensity") and isinstance(v, (int, float)) and 120.0 <= float(v) <= 1200.0:
+                is_mile = (units == 1)
+                dist_meters = 1609.344 if is_mile else 1000.0
+                threshold_pace = dist_meters / threshold_speed
+                pct = (threshold_pace / float(v)) * 100.0
+                new_dict[k] = round(pct, 1)
+            elif k in ("intensity_min", "intensity_max") and isinstance(v, (int, float)) and 120.0 <= float(v) <= 1200.0:
+                is_mile = (units == 1)
+                dist_meters = 1609.344 if is_mile else 1000.0
+                threshold_pace = dist_meters / threshold_speed
+                pct = (threshold_pace / float(v)) * 100.0
+                new_dict[k] = round(pct, 1)
+            else:
+                new_dict[k] = convert_paces_to_percentages(v, threshold_speed, units)
+        return new_dict
+    else:
+        return data
+
+
 def normalize_structure(structure_data: dict[str, Any]) -> dict[str, Any]:
     """Normalize native-like, simplified, or other structure formats into the simplified structure format."""
     if not isinstance(structure_data, dict):
@@ -727,6 +798,18 @@ class TPClient:
             "account_type": "premium" if is_premium else "basic",
         }
 
+    async def get_settings(self) -> dict[str, Any]:
+        """Fetch athlete settings (zones, units)."""
+        athlete_id = await self.ensure_athlete_id()
+        headers = await self._get_auth_headers()
+        endpoint = f"{TP_API_BASE}/fitness/v1/athletes/{athlete_id}/settings"
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            logger.info("Fetching athlete settings...")
+            response = await client.get(endpoint, headers=headers)
+            if response.status_code != 200:
+                raise ValueError(f"Failed to fetch athlete settings: HTTP {response.status_code}")
+            return response.json()
+
     async def get_workouts(
         self, start_date: str, end_date: str, workout_filter: str = "all"
     ) -> dict[str, Any]:
@@ -1010,6 +1093,23 @@ class TPClient:
                     structure_data["primaryIntensityMetric"] = "percentOfThresholdPace"
                 elif sport in ("Bike", "MtnBike"):
                     structure_data["primaryIntensityMetric"] = "percentOfFtp"
+
+            # Convert raw running pace targets to percentages of threshold speed
+            if sport == "Run" and isinstance(structure_data, dict):
+                try:
+                    settings = await self.get_settings()
+                    units = settings.get("units", 2)
+                    threshold_speed = 3.92157
+                    speed_zones = settings.get("speedZones", [])
+                    for zone in speed_zones:
+                        if zone.get("workoutTypeId") == 0:
+                            threshold_speed = zone.get("threshold", threshold_speed)
+                            break
+                    logger.info("Pace conversion: running threshold speed: %s m/s, units: %s", threshold_speed, units)
+                    structure_data = convert_paces_to_percentages(structure_data, threshold_speed, units)
+                except Exception as ex:
+                    logger.warning("Failed to fetch settings for running pace-to-percentage conversion: %s. Using default 3.92 m/s.", ex)
+                    structure_data = convert_paces_to_percentages(structure_data, 3.92157, 2)
 
             try:
                 normalized_structure = normalize_structure(structure_data)
